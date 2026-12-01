@@ -25,3 +25,10 @@ people:
   - {name: male_adult_construction_01_new, x: -11.8, y: 12.0, yaw_deg: 180}
   - {name: M_Medical_01, x: -16.0, y: -2.0, yaw_deg: 0}
   - {name: F_Business_02, x: -2.0, y: -8.0, yaw_deg: 90}
+# Fixed wall camera on the east wall, about 4.5 m up, looking west-north-west over the open
+# floor south of the racks (yaw 168 = mostly -X with a little +Y; pitch 18 = slightly down).
+# Checked on vision-station-01: it sees waypoints 0-2, 6 and 7, the rack aisle entrances and the
+# people at (-4, 1), (-16, -2) and, at the left edge, (-2, -8). The racks hide the robot while it
+# walks inside the aisles.
+cameras:
+  - {name: warehouse_wall, x: 5.0, y: -3.0, z: 4.5, yaw_deg: 168, pitch_deg: 18, fov_deg: 90}
