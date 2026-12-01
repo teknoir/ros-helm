@@ -44,6 +44,19 @@ jobs:
     permissions:
       contents: read
       packages: write
+  image-ros-helm-ros-rtsp-bridge:
+    uses: teknoir/ci-workflows/.github/workflows/image.yml@main
+    with:
+      image: ros-helm/ros-rtsp-bridge
+      context: docker/src/ros-rtsp-bridge
+      file: docker/src/ros-rtsp-bridge/Dockerfile
+      platforms: linux/amd64,linux/arm64/v8
+      visibility: public
+      runs-on: ubuntu-latest
+      timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
   image-ros-helm-tb3-headless-launch:
     uses: teknoir/ci-workflows/.github/workflows/image.yml@main
     with:
