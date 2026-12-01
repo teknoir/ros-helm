@@ -11,6 +11,7 @@ Files in `nviros-humanoid/`:
 | `warehouse_humanoid_ros2_teleop.py` | Main script: scene, robot, camera, ROS 2 node, control loop |
 | `humanoid_control.py` | Command clamp/deadband/slew filter, watchdog, fall detector, pacer, frame clock |
 | `path_follower.py` | Route loading/validation and the pure-pursuit follower |
+| `scene_cameras.py` | Route `cameras` parsing/validation and the fixed-camera pose math |
 | `scenes.py` | Scene USD path helper shared by the main script and the map exporter |
 | `export_occupancy_map.py` | Offline 2D occupancy map export (for planning patrol routes) |
 | `routes/example_patrol.yaml` | Example patrol route for `--scene flat_grid` |
@@ -78,6 +79,18 @@ also the working directory for the script, so relative paths resolve there:
 | `--jpeg-quality` | 75 | JPEG quality |
 | `--teleop-hold-s` | 3.0 | How long any Twist (zero included) keeps teleop in control over patrol |
 | `--no-people` | off | Do not spawn the route's static people |
+| `--no-scene-cameras` | off | Do not create the route's fixed scene cameras |
+
+### Topics
+
+| Topic | Type | Direction |
+|---|---|---|
+| `--image-topic` (`/humanoid/camera/image/compressed`) | `sensor_msgs/CompressedImage` | head camera, published |
+| route `cameras[].topic` (`/scene/<name>/image/compressed`) | `sensor_msgs/CompressedImage` | one per scene camera, published |
+| `--odom-topic` (`/humanoid/odom`) | `nav_msgs/Odometry` | published |
+| `/tf` (`odom -> base_link`) | `tf2_msgs/TFMessage` | published |
+| `--cmd-vel-topic` (`/humanoid/cmd_vel`) | `geometry_msgs/Twist` | subscribed |
+| `--path-topic` (`/humanoid/path`) | `nav_msgs/Path` | subscribed |
 
 ## Control model
 
@@ -145,6 +158,8 @@ waypoints:
   - {x: -5.0, y: 0.0}
 people:                 # optional, static characters
   - {name: F_Business_02, x: -2.5, y: -6.5, yaw_deg: 90}
+cameras:                # optional, static fixed cameras
+  - {name: warehouse_wall, x: 5.0, y: -3.0, z: 4.5, yaw_deg: 168, pitch_deg: 18, fov_deg: 90}
 ```
 
 - At least 2 waypoints; numbers only; `speed` in 0.1..0.8; only `frame: world`.
@@ -152,6 +167,31 @@ people:                 # optional, static characters
   `male_adult_construction_05_new`, `F_Business_02`, `female_adult_police_01_new`,
   `male_adult_construction_01_new`, `M_Medical_01`. They are added as static
   references under `/World/People/<name>_<i>` (no animation).
+
+### Scene cameras
+
+Fixed cameras (a surveillance camera on a warehouse wall) declared under `cameras`;
+each is rendered and published on its own `CompressedImage` topic. They need a route
+(they are declared in the route file) and are created unless `--no-scene-cameras` is
+given. Every field except `name`, `x`, `y` and `z` is optional:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | `^[a-z][a-z0-9_]{0,31}$` (ROS topic-safe, no `-`); unique |
+| `x`, `y`, `z` | required | World position in meters; `z > 0` (the camera is mounted above the floor) |
+| `yaw_deg` | 0 | Heading in the world XY plane: 0 looks along +X, 90 along +Y; any value, normalised to (-180, 180] |
+| `pitch_deg` | 20 | Positive looks down, range -89..89 |
+| `fov_deg` | 90 | Horizontal field of view, range 20..150 |
+| `topic` | `/scene/<name>/image/compressed` | Absolute topic over `[A-Za-z0-9_/]`, no `//`, no trailing `/`, no token starting with a digit; unique, and not one of the script's own topics (head camera, odometry, path, cmd_vel, `/tf`) |
+| `frame_id` | `<name>_optical` | Non-empty `CompressedImage.header.frame_id` |
+| `width`, `height` | `--width`, `--height` | Per-camera resolution: 64..3840 and 64..2160 |
+| `publish_hz` | `--publish-hz` | Per-camera publish rate in (0, 30] Hz |
+
+Each camera is created under `/World/SceneCameras/<name>`; a camera that cannot be
+created, or whose topic is one of the script's own, is skipped with a warning, never fatal. The head camera and all scene
+cameras share one `world.render()` per loop iteration, so every extra camera costs
+GPU time on every render even when its `publish_hz` is lower than the head camera's.
+
 - Routes for the warehouse must be planned from the occupancy map (below), not
   hand-placed. `routes/example_patrol.yaml` is a flat-grid demo route.
 
@@ -199,4 +239,5 @@ uvx --with pyyaml pytest -q tests
 python3 -m py_compile nviros-humanoid/*.py
 ```
 
-The tests cover `humanoid_control.py` and `path_follower.py` only (no Isaac Sim, no ROS).
+The tests cover `humanoid_control.py`, `path_follower.py` and `scene_cameras.py` only
+(no Isaac Sim, no ROS).

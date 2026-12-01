@@ -1,10 +1,12 @@
 import json
 import math
+import os
 import sys
 
 import pytest
 
-from path_follower import PurePursuit, load_route, nearest_waypoint_index
+from path_follower import PurePursuit, load_route, nearest_waypoint_index, route_from_dict
+from scene_cameras import SceneCamera, forward_vector
 
 ROUTE_DICT = {
     "frame": "world",
@@ -49,6 +51,37 @@ def test_load_route_json(tmp_path):
     route = load_route(str(path))
     assert route.waypoints[1] == (0.0, -5.0)
     assert route.people[1].yaw_deg == pytest.approx(0.0)  # default
+
+
+def test_load_route_with_cameras():
+    data = json.loads(json.dumps(ROUTE_DICT))
+    data["cameras"] = [{"name": "wall", "x": 1.0, "y": 2.0, "z": 3.0}]
+    route = route_from_dict(data, source="route")
+    assert len(route.cameras) == 1
+    assert isinstance(route.cameras[0], SceneCamera)
+    assert route.cameras[0].name == "wall"
+
+
+def test_load_route_without_cameras():
+    route = route_from_dict(json.loads(json.dumps(ROUTE_DICT)), source="route")
+    assert route.cameras == []
+
+
+def test_warehouse_patrol_route_has_one_wall_camera():
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..",
+        "nviros-humanoid",
+        "routes",
+        "warehouse_patrol.yaml",
+    )
+    route = load_route(path)
+    assert len(route.cameras) == 1
+    cam = route.cameras[0]
+    assert cam.name == "warehouse_wall"
+    fx, _fy, fz = forward_vector(cam.yaw_deg, cam.pitch_deg)
+    assert fx < -0.9  # looking mostly towards -X
+    assert fz < 0.0  # and down
 
 
 def test_load_route_json_fallback_without_pyyaml(tmp_path, monkeypatch):

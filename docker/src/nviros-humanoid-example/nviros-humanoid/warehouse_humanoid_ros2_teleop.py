@@ -5,6 +5,7 @@ Headless Isaac Sim standalone script that:
 - Loads a scene (Simple Warehouse, or a flat grid for testing)
 - Spawns a Unitree H1 via the shipped H1FlatTerrainPolicy locomotion policy
 - Attaches an RGB camera (130 deg FOV) to the humanoid head
+- Renders the route's fixed scene cameras (surveillance-style views) and publishes each
 - Publishes sensor_msgs/msg/CompressedImage (JPEG) on ROS 2
 - Subscribes to geometry_msgs/msg/Twist (cmd_vel) with rclpy and/or follows a
   patrol route (pure pursuit) from a YAML/JSON route file
@@ -45,6 +46,11 @@ from humanoid_control import (  # noqa: E402  (path set up above)
     RtfMeter,
 )
 from path_follower import PurePursuit, load_route, nearest_waypoint_index  # noqa: E402
+from scene_cameras import (  # noqa: E402
+    camera_orientation_wxyz,
+    focal_length_mm as scene_focal_length_mm,  # the head camera already binds `focal_length_mm`
+    forward_vector,
+)
 from scenes import scene_usd  # noqa: E402
 
 # -----------------------------------------------------------------------------
@@ -94,6 +100,9 @@ parser.add_argument(
     help="how long any Twist (zero included) keeps teleop in control over patrol [s]",
 )
 parser.add_argument("--no-people", action="store_true", help="do not spawn the route's people")
+parser.add_argument(
+    "--no-scene-cameras", action="store_true", help="do not create the route's fixed scene cameras"
+)
 args, _unknown = parser.parse_known_args()
 _ignored_args = [arg for arg in _unknown if not arg.startswith("--/")]  # "--/" = Kit settings
 if _ignored_args:
@@ -221,15 +230,32 @@ except Exception as _nav_exc:  # nav_msgs/tf2_msgs missing: keep the rest runnin
     print(f"[ros] nav_msgs/tf2_msgs unavailable ({_nav_exc}); odometry, tf and Path input disabled")
 
 
+def rgba_to_rgb_u8(rgba):
+    """uint8 RGB from an Isaac RGBA frame; None when there is no frame."""
+    if rgba is None or not hasattr(rgba, "shape") or rgba.size == 0:
+        return None
+    rgb = rgba[..., :3]
+
+    # Make sure uint8 RGB
+    if rgb.dtype != np.uint8:
+        # Some pipelines return float in [0, 1]
+        if np.nanmax(rgb) <= 1.0:
+            rgb = (np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+        else:
+            rgb = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+    return rgb
+
+
 class HumanoidRosNode(Node):
     """Camera publisher, Twist subscriber, odometry/tf publisher, Path subscriber."""
 
     def __init__(self, cmd_vel_topic, image_topic, odom_topic, path_topic, frame_id, jpeg_quality):
         super().__init__("isaac_sim_humanoid")
-        self._frame_id = frame_id
         self._jpeg_quality = int(jpeg_quality)
 
-        self._image_pub = self.create_publisher(CompressedImage, image_topic, qos_profile_sensor_data)
+        # (publisher, frame_id) per handle; handle 0 is the head camera.
+        self._image_pubs = []
+        self.add_image_publisher(image_topic, frame_id)
         self._twist = (0.0, 0.0, 0.0)
         self._twist_wall = None
         self._pending_paths = []
@@ -288,10 +314,17 @@ class HumanoidRosNode(Node):
         return points
 
     # -- outputs -------------------------------------------------------------
-    def publish_image(self, rgb_u8):
+    def add_image_publisher(self, topic, frame_id) -> int:
+        """Register another CompressedImage publisher; returns its handle."""
+        publisher = self.create_publisher(CompressedImage, topic, qos_profile_sensor_data)
+        self._image_pubs.append((publisher, frame_id))
+        return len(self._image_pubs) - 1
+
+    def publish_image(self, rgb_u8, handle=0):
+        publisher, frame_id = self._image_pubs[handle]
         msg = CompressedImage()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = self._frame_id
+        msg.header.frame_id = frame_id
         msg.format = "jpeg"
 
         # cv2 expects BGR, Isaac gives RGB
@@ -301,7 +334,7 @@ class HumanoidRosNode(Node):
         )
         if success:
             msg.data = encoded.tobytes()
-            self._image_pub.publish(msg)
+            publisher.publish(msg)
 
     def publish_odom(self, x, y, z, quat_wxyz, vx, vy, wz):
         if self._odom_pub is None:
@@ -808,6 +841,80 @@ if camera_prim.IsValid():
     camera_prim.CreateAttribute("postProcess:vignette:enabled", Sdf.ValueTypeNames.Bool).Set(False)
     camera_prim.CreateAttribute("postProcess:filmGrain:enabled", Sdf.ValueTypeNames.Bool).Set(False)
 
+
+# -----------------------------------------------------------------------------
+# Scene cameras: fixed wall-mounted views declared in the route file
+# -----------------------------------------------------------------------------
+class SceneCameraRuntime:
+    """One route scene camera: its spec, Isaac camera and publish state."""
+
+    def __init__(self, spec, camera, width, height, publish_hz):
+        self.spec = spec
+        self.camera = camera
+        self.width = width
+        self.height = height
+        self.clock = FrameClock(max(float(publish_hz), 1e-6))
+        self.handle = None  # publisher handle, assigned once the ROS node exists
+        self.frames = 0  # frames published since the last stats line
+
+
+scene_cameras = []
+# Topics this script already uses: a scene camera on one of them would mix its images into
+# the head camera's stream or put a CompressedImage publisher on a topic of another type.
+reserved_topics = {args.image_topic, args.odom_topic, args.path_topic, args.cmd_vel_topic, "/tf"}
+if route is not None and route.cameras and not args.no_scene_cameras:
+    for spec in route.cameras:
+        if spec.topic in reserved_topics:
+            print(f"[scene-camera] warning: {spec.name} uses the reserved topic {spec.topic}; skipping")
+            continue
+        cam_width = spec.width if spec.width is not None else args.width
+        cam_height = spec.height if spec.height is not None else args.height
+        cam_hz = spec.publish_hz if spec.publish_hz is not None else args.publish_hz
+        prim_path = f"/World/SceneCameras/{spec.name}"
+        # Scene cameras are decorative telemetry: one that cannot be created is
+        # skipped (and its half-created prim removed), never fatal.
+        scene_camera = None
+        try:
+            # No `frequency`: FrameClock paces publishing and get_rgba() reads the latest frame. Isaac's
+            # Camera rejects frequencies that do not divide the app's rate limit (e.g. 14 Hz at 60 Hz).
+            scene_camera = Camera(prim_path=prim_path, resolution=(cam_width, cam_height))
+            scene_camera.initialize()
+            scene_camera.set_world_pose(
+                position=[spec.x, spec.y, spec.z],
+                orientation=list(camera_orientation_wxyz(spec.yaw_deg, spec.pitch_deg)),
+                camera_axes="world",
+            )
+            scene_aperture_mm = 36.0
+            scene_camera.set_horizontal_aperture(scene_aperture_mm)
+            scene_camera.set_vertical_aperture(scene_aperture_mm * cam_height / cam_width)
+            scene_camera.set_focal_length(scene_focal_length_mm(spec.fov_deg, scene_aperture_mm))
+            scene_camera_prim = stage.GetPrimAtPath(prim_path)
+            if scene_camera_prim.IsValid():
+                scene_camera_prim.CreateAttribute("postProcess:chromaticAberration:chromaticAberrationEnabled", Sdf.ValueTypeNames.Bool).Set(False)
+                scene_camera_prim.CreateAttribute("postProcess:vignette:enabled", Sdf.ValueTypeNames.Bool).Set(False)
+                scene_camera_prim.CreateAttribute("postProcess:filmGrain:enabled", Sdf.ValueTypeNames.Bool).Set(False)
+        except Exception as exc:
+            print(f"[scene-camera] warning: could not create {spec.name} at {prim_path}: {exc}; skipping")
+            if scene_camera is not None:
+                try:
+                    scene_camera.destroy()  # releases its render product
+                except Exception:
+                    pass
+            try:
+                stage.RemovePrim(prim_path)
+            except Exception:
+                pass
+            continue
+
+        scene_cameras.append(SceneCameraRuntime(spec, scene_camera, cam_width, cam_height, cam_hz))
+        fx, fy, fz = forward_vector(spec.yaw_deg, spec.pitch_deg)
+        print(
+            f"[scene-camera] {spec.name} at ({spec.x:.2f}, {spec.y:.2f}, {spec.z:.2f}) "
+            f"yaw {spec.yaw_deg:.0f} pitch {spec.pitch_deg:.0f} fov {spec.fov_deg:.0f} "
+            f"looking ({fx:+.2f}, {fy:+.2f}, {fz:+.2f}) "
+            f"{cam_width}x{cam_height} @ {cam_hz:g} Hz -> {spec.topic}"
+        )
+
 # -----------------------------------------------------------------------------
 # Start ROS 2 node + run loop
 # -----------------------------------------------------------------------------
@@ -820,6 +927,18 @@ node = HumanoidRosNode(
     frame_id=args.frame_id,
     jpeg_quality=args.jpeg_quality,
 )
+for scene_runtime in list(scene_cameras):
+    try:
+        scene_runtime.handle = node.add_image_publisher(
+            scene_runtime.spec.topic, scene_runtime.spec.frame_id
+        )
+    except Exception as exc:  # e.g. a topic name ROS 2 rejects: skip the camera, never fatal
+        print(f"[scene-camera] warning: no publisher for {scene_runtime.spec.name} on {scene_runtime.spec.topic}: {exc}; skipping")
+        try:
+            scene_runtime.camera.destroy()  # stop rendering a camera nobody publishes
+        except Exception:
+            pass
+        scene_cameras.remove(scene_runtime)
 
 timeline = omni.timeline.get_timeline_interface()
 timeline.play()
@@ -844,6 +963,8 @@ last_log_wall = time.monotonic()
 print("[isaac] running. Topics:")
 print(f"  cmd_vel (Twist sub): {args.cmd_vel_topic}")
 print(f"  camera (CompressedImage pub): {args.image_topic}")
+for scene_runtime in scene_cameras:
+    print(f"  scene camera {scene_runtime.spec.name} (CompressedImage pub): {scene_runtime.spec.topic}")
 if ROS_NAV_AVAILABLE:
     print(f"  odometry (Odometry pub): {args.odom_topic}")
     print(f"  tf (odom -> base_link): /tf")
@@ -865,24 +986,27 @@ try:
 
         rclpy.spin_once(node, timeout_sec=0.0)
 
-        if image_clock.due(sim_t):
-            # Render just-in-time so the camera has a fresh frame, then publish.
+        head_due = image_clock.due(sim_t)
+        scene_due = [scene_runtime for scene_runtime in scene_cameras if scene_runtime.clock.due(sim_t)]
+
+        # One render draws every camera, so render once when any camera is due.
+        if head_due or scene_due:
             world.render()
-            rgba = camera.get_rgba()
-            if rgba is not None and hasattr(rgba, "shape") and rgba.size > 0:
-                rgb = rgba[..., :3]
 
-                # Make sure uint8 RGB
-                if rgb.dtype != np.uint8:
-                    # Some pipelines return float in [0, 1]
-                    if np.nanmax(rgb) <= 1.0:
-                        rgb = (np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
-                    else:
-                        rgb = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
-
+        if head_due:
+            rgb = rgba_to_rgb_u8(camera.get_rgba())
+            if rgb is not None:
                 node.publish_image(rgb)
                 frames_since_log += 1
             image_clock.mark(sim_t)
+
+        for scene_runtime in scene_due:
+            rgb = rgba_to_rgb_u8(scene_runtime.camera.get_rgba())
+            if rgb is not None:
+                node.publish_image(rgb, scene_runtime.handle)
+                scene_runtime.frames += 1
+            # A camera with no frame still marks its clock (same as the head camera).
+            scene_runtime.clock.mark(sim_t)
 
         if ROS_NAV_AVAILABLE and odom_clock.due(sim_t):
             bx, by, bz, bquat = base_pose()
@@ -906,13 +1030,21 @@ try:
             window = wall_t - last_log_wall
             rtf_text = f"{rtf:.2f}" if rtf is not None else "n/a"
             waypoint_text = str(pursuit.segment_index) if pursuit is not None else "-"
+            scene_text = ""
+            if scene_cameras:
+                scene_text = " scene=" + ",".join(
+                    f"{scene_runtime.spec.name}:{scene_runtime.frames / window:.1f}"
+                    for scene_runtime in scene_cameras
+                )
             print(
                 f"[stats] t={sim_t:7.1f}s rtf={rtf_text} "
                 f"img={frames_since_log / window:4.1f}fps mode={active_mode} "
                 f"cmd=({last_cmd[0]:+.2f},{last_cmd[1]:+.2f},{last_cmd[2]:+.2f}) "
-                f"wp={waypoint_text} falls={falls}"
+                f"wp={waypoint_text} falls={falls}{scene_text}"
             )
             frames_since_log = 0
+            for scene_runtime in scene_cameras:
+                scene_runtime.frames = 0
             last_log_wall = wall_t
 
 except KeyboardInterrupt:

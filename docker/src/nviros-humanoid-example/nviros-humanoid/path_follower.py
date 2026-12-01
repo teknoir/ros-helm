@@ -11,6 +11,8 @@ import json
 import math
 from dataclasses import dataclass, field
 
+from scene_cameras import SceneCamera, parse_scene_cameras
+
 # Characters verified to exist in the Isaac Sim 5.1 asset pack under
 # /Isaac/People/Characters/<name>/<name>.usd
 ALLOWED_CHARACTERS = (
@@ -37,6 +39,7 @@ class Route:
     speed: float = 0.7
     waypoints: list = field(default_factory=list)  # [(x, y), ...]
     people: list = field(default_factory=list)  # [Person, ...]
+    cameras: list = field(default_factory=list)  # [SceneCamera, ...]
 
 
 def _is_number(value) -> bool:
@@ -135,6 +138,7 @@ def route_from_dict(data, source: str = "<route>") -> Route:
         speed=float(speed),
         waypoints=waypoints,
         people=people,
+        cameras=parse_scene_cameras(data.get("cameras"), source),
     )
 
 
