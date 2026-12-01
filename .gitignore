@@ -3,4 +3,6 @@ tmp
 *.iml
 *.key
 *.pem
-*.crt
+*.crt__pycache__/
+*.pyc
+.pytest_cache/
