@@ -3,6 +3,17 @@ entries:
   ros:
   - apiVersion: v2
     appVersion: 0.0.1
+    created: "2026-12-01T17:02:00.07003077Z"
+    description: Chart to install ROS
+    digest: c1b3ad84dcdacb4acbd68c9e2b52fae2d074da793545af19b49ae730797f815c
+    icon: https://www.ros.org/wp-content/uploads/2013/10/ros_logo.png
+    name: ros
+    type: application
+    urls:
+    - https://github.com/teknoir/ros-helm/releases/download/ros-0.1.0/ros-0.1.0.tgz
+    version: 0.1.0
+  - apiVersion: v2
+    appVersion: 0.0.1
     created: "2026-05-08T14:27:12.982532855Z"
     description: Chart to install ROS
     digest: bde10a5177d1569c7ba47cf5d28786f55209899152e7d80d0346a33deb74b8d9
@@ -632,4 +643,4 @@ entries:
     urls:
     - https://github.com/teknoir/ros-helm/releases/download/ros-0.0.0-alpha.1/ros-0.0.0-alpha.1.tgz
     version: 0.0.0-alpha.1
-generated: "2026-06-10T16:38:48.792812895Z"
+generated: "2026-12-01T17:02:00.07019861Z"
