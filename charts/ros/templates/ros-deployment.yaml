@@ -1,5 +1,9 @@
 {{- range $instance := .Values.instances }}
 {{- if not $instance.nviros }}
+{{- $workspaceVolume := true }}
+{{- if hasKey $instance "workspaceVolume" }}
+{{- $workspaceVolume = $instance.workspaceVolume }}
+{{- end }}
 
 {{- if not (empty $instance.nodePorts) }}
 ---
@@ -62,12 +66,16 @@ spec:
           {{- end }}
           securityContext:
             runAsUser: 0
+          {{- if or $workspaceVolume $.Values.defaults.volumeMounts $instance.volumeMounts }}
           volumeMounts:
+            {{- if $workspaceVolume }}
             - name: workspace-volume
               mountPath: /ros_ws
-        {{- if or $.Values.defaults.volumeMounts $instance.volumeMounts }}
+            {{- end }}
+            {{- if or $.Values.defaults.volumeMounts $instance.volumeMounts }}
             {{- toYaml (default $.Values.defaults.volumeMounts $instance.volumeMounts) | nindent 12 }}
-        {{- end }}
+            {{- end }}
+          {{- end }}
         {{- end }}
       {{- end }}
       containers:
@@ -108,7 +116,13 @@ spec:
 
             # Default to UDPv4 only in Kubernetes unless you opt into SHM explicitly  [oai_citation:7‡fast-dds.docs.eprosima.com](https://fast-dds.docs.eprosima.com/en/latest/fastdds/env_vars/env_vars.html)
             - name: FASTDDS_BUILTIN_TRANSPORTS
-              value: "UDPv4"
+              value: {{ default "UDPv4" $instance.fastddsBuiltinTransports | quote }}
+            {{- with $.Values.defaults.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $instance.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- if not (empty $instance.nodePorts) }}
           ports:
             {{- range $port := $instance.nodePorts }}
@@ -119,20 +133,28 @@ spec:
           {{- end }}
           resources:
             {{- toYaml (default $.Values.defaults.resources $instance.resources) | nindent 12 }}
+          {{- if or $workspaceVolume $.Values.defaults.volumeMounts $instance.volumeMounts }}
           volumeMounts:
+            {{- if $workspaceVolume }}
             - name: workspace-volume
               mountPath: /ros_ws
+            {{- end }}
             {{- if or $.Values.defaults.volumeMounts $instance.volumeMounts }}
             {{- toYaml (default $.Values.defaults.volumeMounts $instance.volumeMounts) | nindent 12 }}
             {{- end }}
+          {{- end }}
+      {{- if or $workspaceVolume $.Values.defaults.volumes $instance.volumes }}
       volumes:
+        {{- if $workspaceVolume }}
         - name: workspace-volume
           hostPath:
             # directory location on host
             path: "{{ default $.Values.defaults.hostWorkspacePath $instance.hostWorkspacePath }}"
             type: DirectoryOrCreate
+        {{- end }}
         {{- if or $.Values.defaults.volumes $instance.volumes }}
         {{- toYaml (default $.Values.defaults.volumes $instance.volumes) | nindent 8 }}
         {{- end }}
+      {{- end }}
 {{- end }}
 {{- end }}
