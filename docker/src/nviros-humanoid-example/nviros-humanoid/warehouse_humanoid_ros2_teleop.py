@@ -1,174 +1,172 @@
 """
-warehouse_humanoid_ros2_teleop_compressed.py
+warehouse_humanoid_ros2_teleop.py
 
 Headless Isaac Sim standalone script that:
-- Loads Simple Warehouse environment
-- Loads Humanoid asset
-- Attaches an RGB camera to the humanoid
-- Publishes sensor_msgs/msg/CompressedImage (JPEG) on ROS2
-- Subscribes to geometry_msgs/msg/Twist (cmd_vel) via Isaac Sim ROS2 bridge node
-- Applies Twist as simple planar motion (x/y) + yaw (steer)
+- Loads a scene (Simple Warehouse, or a flat grid for testing)
+- Spawns a Unitree H1 via the shipped H1FlatTerrainPolicy locomotion policy
+- Attaches an RGB camera (130 deg FOV) to the humanoid head
+- Publishes sensor_msgs/msg/CompressedImage (JPEG) on ROS 2
+- Subscribes to geometry_msgs/msg/Twist (cmd_vel) with rclpy and/or follows a
+  patrol route (pure pursuit) from a YAML/JSON route file
+- Publishes nav_msgs/msg/Odometry and the odom->base_link tf when available
+- Accepts nav_msgs/msg/Path on --path-topic to replace the patrol waypoints
+- Clamps/deadbands/slew-limits the command and resets the robot after a fall
 
-Tested conceptually against Isaac Sim 5.x APIs shown in docs; you may need to adjust
-asset paths slightly if your asset packs are older/newer.
+Modes:
+  teleop  (default without --route): drive with Twist on /humanoid/cmd_vel
+  patrol  (default with --route):   follow the route waypoints
+
+Run inside the Isaac Sim container:
+  ./python.sh /ros_ws/teknoir-artifacts/nviros-humanoid/warehouse_humanoid_ros2_teleop.py \
+      --mode patrol --route routes/example_patrol.yaml --scene flat_grid
+
+See README.md in the example folder for all arguments and the route schema.
 """
 
 import argparse
-import io
 import math
+import os
 import sys
 import time
-import os
+
 import cv2
 import numpy as np
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from humanoid_control import (  # noqa: E402  (path set up above)
+    CommandFilter,
+    CommandLimits,
+    FallDetector,
+    FrameClock,
+    RealTimePacer,
+    RtfMeter,
+)
+from path_follower import PurePursuit, load_route, nearest_waypoint_index  # noqa: E402
+from scenes import scene_usd  # noqa: E402
+
 # -----------------------------------------------------------------------------
-# Parse args (keep it simple; you can also hardcode constants if you prefer)
+# Parse args (before SimulationApp: the render preset changes its config)
 # -----------------------------------------------------------------------------
 parser = argparse.ArgumentParser()
 parser.add_argument("--cmd-vel-topic", default="/humanoid/cmd_vel", help="ROS2 Twist topic to subscribe to")
 parser.add_argument("--image-topic", default="/humanoid/camera/image/compressed", help="ROS2 CompressedImage topic to publish")
+parser.add_argument("--odom-topic", default="/humanoid/odom", help="ROS2 nav_msgs/Odometry topic to publish")
+parser.add_argument("--path-topic", default="/humanoid/path", help="ROS2 nav_msgs/Path topic that replaces the patrol waypoints")
 parser.add_argument("--frame-id", default="humanoid_camera_optical", help="frame_id in CompressedImage.header")
-parser.add_argument("--width", type=int, default=640)
-parser.add_argument("--height", type=int, default=480)
-parser.add_argument("--publish-hz", type=float, default=5.0, help="Compressed image publish rate")
-parser.add_argument("--jpeg-quality", type=int, default=55, help="JPEG quality (1-95 typical)")
+parser.add_argument("--width", type=int, default=960)
+parser.add_argument("--height", type=int, default=540)
+parser.add_argument("--publish-hz", type=float, default=10.0, help="Compressed image publish rate")
+parser.add_argument("--jpeg-quality", type=int, default=75, help="JPEG quality (1-95 typical)")
+parser.add_argument(
+    "--mode",
+    choices=("teleop", "patrol"),
+    default=None,
+    help="teleop or patrol; default: patrol when --route is given, else teleop",
+)
+parser.add_argument(
+    "--route",
+    default=None,
+    help="patrol route YAML/JSON; relative paths resolve against this script's directory",
+)
+parser.add_argument(
+    "--scene",
+    choices=("full_warehouse", "flat_grid"),
+    default="full_warehouse",
+    help="full_warehouse or flat_grid (an empty grid, useful for route tuning)",
+)
+parser.add_argument("--start-x", type=float, default=-5.0)
+parser.add_argument("--start-y", type=float, default=-5.0)
+parser.add_argument("--start-yaw-deg", type=float, default=0.0)
+parser.add_argument("--render-preset", choices=("fast", "quality"), default="fast")
+parser.add_argument(
+    "--camera-pitch-deg",
+    type=float,
+    default=20.0,
+    help="camera mount pitch in degrees, positive looks down [default: 20]",
+)
+parser.add_argument(
+    "--teleop-hold-s",
+    type=float,
+    default=3.0,
+    help="how long any Twist (zero included) keeps teleop in control over patrol [s]",
+)
+parser.add_argument("--no-people", action="store_true", help="do not spawn the route's people")
 args, _unknown = parser.parse_known_args()
+_ignored_args = [arg for arg in _unknown if not arg.startswith("--/")]  # "--/" = Kit settings
+if _ignored_args:
+    print(f"[args] warning: ignoring unknown arguments: {_ignored_args}")
 
-# def is_jetson() -> bool:
-#     # Works in most Jetson containers
-#     for p in ("/etc/nv_tegra_release", "/proc/device-tree/model"):
-#         try:
-#             with open(p, "r") as f:
-#                 s = f.read().lower()
-#             if "jetson" in s or "orin" in s or "tegra" in s or "nvidia" in s:
-#                 return True
-#         except Exception:
-#             pass
-#     return False
-#
-# ON_JETSON = is_jetson()
+mode = args.mode or ("patrol" if args.route else "teleop")
 
-config = {
-    "headless": True,
-}
+route = None
+if args.route:
+    route_path = args.route if os.path.isabs(args.route) else os.path.join(SCRIPT_DIR, args.route)
+    route = load_route(route_path)
+    print(f"[route] loaded {route_path}: {len(route.waypoints)} waypoints, "
+          f"loop={route.loop}, speed={route.speed:.2f} m/s, {len(route.people)} people")
 
-# if ON_JETSON:
-#     config = {
-#         "headless": True,
-#         "renderer": "RayTracedLighting", # Force Real-Time (NOT PathTracing)
-#         "display_options": 3286, # 3286 = Hide UI elements to save resources
-#     }
+if mode == "patrol" and route is None:
+    raise SystemExit("--mode patrol requires --route <file>")
+if mode == "patrol" and route is not None and len(route.waypoints) < 2:
+    raise SystemExit("the patrol route needs at least 2 waypoints")
 
 # -----------------------------------------------------------------------------
 # Isaac Sim must be imported AFTER SimulationApp is created
 # -----------------------------------------------------------------------------
+config = {
+    "headless": True,
+}
+if args.render_preset == "fast":
+    config["renderer"] = "RaytracedLighting"
+
 from isaacsim import SimulationApp
 
 simulation_app = SimulationApp(config)
 
 import carb
-# def optimize_headless_render_for_orin():
-#     settings = carb.settings.get_settings()
-#
-#     # 1. Force Real-Time (Raster)
-#     settings.set_int("/rtx/rendermode", 0)
-#
-#     # 2. CRITICAL: Disable NRD (Denoiser) to stop shader compile errors
-#     settings.set_bool("/rtx/denoising/enabled", False)
-#
-#     # 3. Disable DLSS (Causes grain at 640x480, adds overhead)
-#     settings.set_bool("/rtx/post/dlss/enabled", False)
-#
-#     # 4. Disable Ray Traced Shadows (Sampled Lighting)
-#     # This forces simple shadow maps, which are much faster and don't require denoising
-#     settings.set_bool("/rtx/directLighting/sampledLighting/enabled", False)
-#
-#     # 5. Disable other heavy features
-#     settings.set_bool("/rtx/reflections/enabled", False)
-#     settings.set_bool("/rtx/ambientOcclusion/enabled", False)
-#     settings.set_bool("/rtx/indirectDiffuse/enabled", False)
-#     settings.set_bool("/rtx/translucency/enabled", False)
-#
-#     # --- FIX FOR PHYSX ERROR 222 ---
-#     # Force Physics to run on CPU.
-#     # For 1 robot, CPU is faster than the overhead of launching broken GPU kernels.
-#     settings.set_bool("/physics/physx/useGpu", False)
-#
-#     # Optional: Reduce thread count if CPU is busy
-#     settings.set_int("/physics/physx/solver/numThreads", 4)
-#
-#     settings.set_bool("/rtx/hydra/material/texture_compression_enabled", False)
-#     settings.set_bool("/rtx/material/compressTextures", False)
-#
-#     print("--- Optimized for Jetson Orin Headless ---")
 
-# def optimize_headless_render_for_orin():
-#     settings = carb.settings.get_settings()
-#
-#     # 1. FORCE REAL-TIME MODE (Disable Path Tracing)
-#     # 0 = Real-Time, 1 = Path Tracing, 2 = Iray
-#     settings.set_int("/rtx/rendermode", 0)
-#
-#     # 2. ENABLE DLSS (Crucial for Orin AGX)
-#     # Enable DLSS (Deep Learning Super Sampling)
-#     settings.set_bool("/rtx/post/dlss/enabled", True)
-#     # Set DLSS to "Ultra Performance" mode
-#     # 0: Standard, 1: Ultra Performance, 2: Max Performance, 3: Balanced, 4: Max Quality
-#     settings.set_int("/rtx/post/dlss/execMode", 1)
-#
-#     # 3. ELIMINATE "GRAININESS" (Denoising)
-#     # If using Ray Tracing, you need a denoiser.
-#     # If you just want raw speed and don't care about shadows, turn RT off (see step 4).
-#     settings.set_bool("/rtx/hydra/subdivision/refinementLevel", 0)
-#
-#     # 4. DISABLE EXPENSIVE LIGHTING FEATURES (The "Lightweight" setup)
-#     # Disable Ray Traced Reflections
-#     settings.set_bool("/rtx/reflections/enabled", False)
-#     # Disable Ray Traced Ambient Occlusion
-#     settings.set_bool("/rtx/ambientOcclusion/enabled", False)
-#     # Disable Global Illumination (Indirect Lighting)
-#     settings.set_bool("/rtx/indirectDiffuse/enabled", False)
-#     # Disable Translucency
-#     settings.set_bool("/rtx/translucency/enabled", False)
-#
-#     # 5. LIMIT SAMPLES
-#     # Reduce samples per pixel. For RL, 1 sample is often enough if textures are simple.
-#     settings.set_int("/rtx/pathtracing/spp", 1)
-#     settings.set_int("/rtx/pathtracing/totalSpp", 1)
-#
-#     # 6. SHADOWS
-#     # If you don't need accurate shadows, disable them for massive speedup
-#     settings.set_bool("/rtx/directLighting/sampledLighting/enabled", False)
-#
-#     print("--- Optimized for Jetson Orin Headless ---")
 
-def optimize_headless_render():
+def _set_setting(setter_name, key, value):
     settings = carb.settings.get_settings()
+    try:
+        getattr(settings, setter_name)(key, value)
+    except Exception as exc:  # unknown key on this Isaac version only logs
+        print(f"[render] could not set {key} ({setter_name}): {exc}")
 
-    # 1. Force Real-Time (Raster)
-    settings.set_int("/rtx/rendermode", 0)
 
-    # 2. Keep Denoiser enabled to smooth out ray-traced lighting
-    settings.set_bool("/rtx/denoising/enabled", True)
+def optimize_headless_render(preset):
+    # /rtx/rendermode is a string setting ("RaytracedLighting", not an int)
+    _set_setting("set_string", "/rtx/rendermode", "RaytracedLighting")
 
-    # 3. Enable DLSS and set to Max Quality for 1080p on Ada generation
-    settings.set_bool("/rtx/post/dlss/enabled", True)
-    settings.set_int("/rtx/post/dlss/execMode", 4)  # 4 = Max Quality
+    # Keep the denoiser for smooth ray-traced lighting
+    _set_setting("set_bool", "/rtx/denoising/enabled", True)
 
-    # 4. AGGRESSIVELY DISABLE VRS, Foveated Rendering, and Dynamic Res
-    settings.set_bool("/rtx/vrs/enabled", False)
-    settings.set_bool("/rtx/vrs/foveated/enabled", False)
-    settings.set_bool("/rtx/foveatedRendering/enabled", False)
-    settings.set_bool("/rtx/post/foveatedRendering/enabled", False)
-    settings.set_bool("/rtx/dynamicRes/enabled", False)
+    # DLSS, max quality
+    _set_setting("set_bool", "/rtx/post/dlss/enabled", True)
+    _set_setting("set_int", "/rtx/post/dlss/execMode", 4)  # 4 = Max Quality
 
-    # 5. Disable other heavy features
-    settings.set_bool("/rtx/reflections/enabled", False)
+    # Disable VRS, foveated rendering and dynamic resolution
+    _set_setting("set_bool", "/rtx/vrs/enabled", False)
+    _set_setting("set_bool", "/rtx/vrs/foveated/enabled", False)
+    _set_setting("set_bool", "/rtx/foveatedRendering/enabled", False)
+    _set_setting("set_bool", "/rtx/post/foveatedRendering/enabled", False)
+    _set_setting("set_bool", "/rtx/dynamicRes/enabled", False)
+
+    # Ray-traced seams
+    _set_setting("set_bool", "/rtx/reflections/enabled", False)
+
+    if preset == "fast":
+        _set_setting("set_bool", "/rtx/indirectDiffuse/enabled", False)
+        _set_setting("set_bool", "/rtx/ambientOcclusion/enabled", False)
+        _set_setting("set_bool", "/rtx/translucency/enabled", False)
 
 
 # Enable required extensions (support both 5.x and older naming if present)
 from isaacsim.core.utils.extensions import enable_extension
+
 
 def _enable_first(ext_names):
     last_exc = None
@@ -181,72 +179,170 @@ def _enable_first(ext_names):
             last_exc = e
     raise RuntimeError(f"Could not enable any of: {ext_names}. Last error: {last_exc}")
 
+
 _enable_first(["isaacsim.ros2.bridge", "omni.isaac.ros2_bridge"])
 _enable_first(["isaacsim.sensors.camera", "omni.isaac.sensor"])
 _enable_first(["isaacsim.robot.policy.examples"])
-# if ON_JETSON:
-#     _enable_first(["omni.kit.compatibility_mode"])
 
 simulation_app.update()
 
-# if ON_JETSON:
-#     # Call this AFTER simulation_app.update() or initialization
-#     optimize_headless_render_for_orin()
-
-optimize_headless_render()
+optimize_headless_render(args.render_preset)
 
 # -----------------------------------------------------------------------------
 # Isaac Sim / Omniverse imports
 # -----------------------------------------------------------------------------
-import omni.graph.core as og
 import omni.timeline
+import omni.usd
+from pxr import Gf, Sdf, Usd, UsdGeom
 
 import isaacsim.core.utils.numpy.rotations as rot_utils
 import isaacsim.core.utils.prims as prim_utils
 from isaacsim.core.api import World
-from isaacsim.core.prims import XFormPrim
 from isaacsim.core.utils.stage import add_reference_to_stage
 from isaacsim.storage.native import get_assets_root_path
 from isaacsim.sensors.camera import Camera
 
 # -----------------------------------------------------------------------------
-# ROS2 Python publisher for sensor_msgs/CompressedImage
+# ROS 2 node: camera publisher, cmd_vel subscriber, odometry, path subscriber
 # -----------------------------------------------------------------------------
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
+from geometry_msgs.msg import Twist
 
-from PIL import Image  # used to JPEG-encode
+ROS_NAV_AVAILABLE = True
+try:
+    from geometry_msgs.msg import TransformStamped
+    from nav_msgs.msg import Odometry, Path
+    from tf2_msgs.msg import TFMessage
+except Exception as _nav_exc:  # nav_msgs/tf2_msgs missing: keep the rest running
+    ROS_NAV_AVAILABLE = False
+    print(f"[ros] nav_msgs/tf2_msgs unavailable ({_nav_exc}); odometry, tf and Path input disabled")
 
-class CompressedCamPublisher(Node):
-    def __init__(self, topic: str, frame_id: str, jpeg_quality: int):
-        super().__init__("isaac_sim_compressed_cam_pub")
-        self._pub = self.create_publisher(CompressedImage, topic, qos_profile_sensor_data)
+
+class HumanoidRosNode(Node):
+    """Camera publisher, Twist subscriber, odometry/tf publisher, Path subscriber."""
+
+    def __init__(self, cmd_vel_topic, image_topic, odom_topic, path_topic, frame_id, jpeg_quality):
+        super().__init__("isaac_sim_humanoid")
         self._frame_id = frame_id
         self._jpeg_quality = int(jpeg_quality)
-        # self._buf = io.BytesIO() # No longer needed for cv2
 
-    def publish_rgb(self, rgb_u8: np.ndarray):
+        self._image_pub = self.create_publisher(CompressedImage, image_topic, qos_profile_sensor_data)
+        self._twist = (0.0, 0.0, 0.0)
+        self._twist_wall = None
+        self._pending_paths = []
+
+        self.create_subscription(Twist, cmd_vel_topic, self._on_twist, 10)
+
+        if ROS_NAV_AVAILABLE:
+            self._odom_pub = self.create_publisher(Odometry, odom_topic, 10)
+            self._tf_pub = self.create_publisher(TFMessage, "/tf", 10)
+            self.create_subscription(Path, path_topic, self._on_path, 10)
+        else:
+            self._odom_pub = None
+            self._tf_pub = None
+
+    # -- inputs --------------------------------------------------------------
+    def _on_twist(self, msg):
+        twist = (float(msg.linear.x), float(msg.linear.y), float(msg.angular.z))
+        if not all(math.isfinite(value) for value in twist):
+            self.get_logger().warning(
+                "ignoring Twist with non-finite fields", throttle_duration_sec=5.0
+            )
+            return
+        self._twist = twist
+        self._twist_wall = time.monotonic()
+
+    def last_twist(self, max_age_s):
+        """(vx, vy, wz, received_wall_monotonic) of the newest Twist, or None if stale."""
+        if self._twist_wall is None:
+            return None
+        if (time.monotonic() - self._twist_wall) > float(max_age_s):
+            return None
+        return self._twist + (self._twist_wall,)
+
+    def _on_path(self, msg):
+        points = [(float(pose.pose.position.x), float(pose.pose.position.y)) for pose in msg.poses]
+        if len(points) < 2:
+            self.get_logger().warning(
+                f"ignoring Path with {len(points)} poses (need >= 2)", throttle_duration_sec=5.0
+            )
+            return
+        if not all(math.isfinite(px) and math.isfinite(py) for px, py in points):
+            self.get_logger().warning(
+                "ignoring Path with non-finite coordinates", throttle_duration_sec=5.0
+            )
+            return
+        self._pending_paths.append(points)
+        if len(self._pending_paths) > 4:
+            del self._pending_paths[:-4]
+
+    def take_path(self):
+        """Most recent received Path (list of (x, y)), or None."""
+        if not self._pending_paths:
+            return None
+        points = self._pending_paths[-1]
+        self._pending_paths.clear()
+        return points
+
+    # -- outputs -------------------------------------------------------------
+    def publish_image(self, rgb_u8):
         msg = CompressedImage()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self._frame_id
         msg.format = "jpeg"
 
-        # OPTIMIZATION: Use OpenCV for much faster encoding (C++ backend)
-        # cv2 expects BGR, Isaac gives RGB. Convert or just encode (colors will be swapped if not converted)
-        # For pure speed, we encode as is, but let's do it right:
+        # cv2 expects BGR, Isaac gives RGB
         bgr_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
-
-        # cv2.imencode returns (success, encoded_image)
-        success, encoded_img = cv2.imencode('.jpg', bgr_u8, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality])
-
+        success, encoded = cv2.imencode(
+            ".jpg", bgr_u8, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality]
+        )
         if success:
-            msg.data = encoded_img.tobytes()
-            self._pub.publish(msg)
+            msg.data = encoded.tobytes()
+            self._image_pub.publish(msg)
+
+    def publish_odom(self, x, y, z, quat_wxyz, vx, vy, wz):
+        if self._odom_pub is None:
+            return
+        msg = Odometry()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "odom"
+        msg.child_frame_id = "base_link"
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.position.z = float(z)
+        msg.pose.pose.orientation.x = float(quat_wxyz[1])
+        msg.pose.pose.orientation.y = float(quat_wxyz[2])
+        msg.pose.pose.orientation.z = float(quat_wxyz[3])
+        msg.pose.pose.orientation.w = float(quat_wxyz[0])
+        msg.twist.twist.linear.x = float(vx)
+        msg.twist.twist.linear.y = float(vy)
+        msg.twist.twist.angular.z = float(wz)
+        self._odom_pub.publish(msg)
+
+    def publish_tf(self, x, y, z, quat_wxyz):
+        if self._tf_pub is None:
+            return
+        transform = TransformStamped()
+        transform.header.stamp = self.get_clock().now().to_msg()
+        transform.header.frame_id = "odom"
+        transform.child_frame_id = "base_link"
+        transform.transform.translation.x = float(x)
+        transform.transform.translation.y = float(y)
+        transform.transform.translation.z = float(z)
+        transform.transform.rotation.x = float(quat_wxyz[1])
+        transform.transform.rotation.y = float(quat_wxyz[2])
+        transform.transform.rotation.z = float(quat_wxyz[3])
+        transform.transform.rotation.w = float(quat_wxyz[0])
+        msg = TFMessage()
+        msg.transforms = [transform]
+        self._tf_pub.publish(msg)
+
 
 # -----------------------------------------------------------------------------
-# Build the scene (warehouse + humanoid + camera)
+# Build the scene (environment + people + humanoid + camera)
 # -----------------------------------------------------------------------------
 assets_root = get_assets_root_path()
 if not assets_root:
@@ -255,70 +351,356 @@ if not assets_root:
         "Make sure Isaac Sim assets are installed and asset_root is configured."
     )
 
-# Environment USD (documented under /Isaac/Environments/... in asset packs)
-# WAREHOUSE_USD = assets_root + "/Isaac/Environments/Simple_Warehouse/default_environment.usd"
-# WAREHOUSE_USD = assets_root + "/Isaac/Environments/Simple_Warehouse/warehouse_with_forklifts.usd"
-WAREHOUSE_USD = assets_root + "/Isaac/Environments/Simple_Warehouse/full_warehouse.usd"
+scene_path = scene_usd(assets_root, args.scene)
+print(f"[isaac] loading scene {args.scene}: {scene_path}")
+add_reference_to_stage(scene_path, "/World/Warehouse")
 
-print(f"[isaac] loading warehouse: {WAREHOUSE_USD}")
-add_reference_to_stage(WAREHOUSE_USD, "/World/Warehouse")
+stage = omni.usd.get_context().get_stage()
 
-#HUMANOID_USD = assets_root + "/Isaac/Robots/IsaacSim/Humanoid/humanoid.usd"
-H1_USD = assets_root + "/Isaac/Robots/Unitree/H1/h1.usd"
-# HUMANOID_USD = assets_root + "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"
+# Static characters on the route (for the camera / NVR to detect). Placed before
+# World.reset()/play; no animation.
+if route is not None and not args.no_people and route.people:
+    for index, person in enumerate(route.people):
+        person_path = f"/World/People/{person.name}_{index}"
+        person_usd = f"{assets_root}/Isaac/People/Characters/{person.name}/{person.name}.usd"
+        # People are decorative: one that cannot be placed is skipped, never fatal.
+        try:
+            if Sdf.Layer.FindOrOpen(person_usd) is None:
+                print(f"[people] warning: {person_usd} not found; skipping {person.name}")
+                continue
+            try:
+                add_reference_to_stage(person_usd, person_path)
+            except Exception as exc:
+                print(f"[people] warning: could not add {person.name} from {person_usd}: {exc}")
+                try:
+                    stage.RemovePrim(person_path)
+                except Exception:
+                    pass
+                continue
+            person_prim = stage.GetPrimAtPath(person_path)
+            if not person_prim or not person_prim.IsValid():
+                print(f"[people] warning: {person_path} did not load from {person_usd}")
+                continue
+            # XformCommonAPI fails on prims that carry an orient op, so author the
+            # xform ops directly (same Quatd -> Quatf conversion as the camera below).
+            orient_d = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), float(person.yaw_deg)).GetQuat()
+            orient_f = Gf.Quatf(
+                float(orient_d.GetReal()),
+                Gf.Vec3f(
+                    float(orient_d.GetImaginary()[0]),
+                    float(orient_d.GetImaginary()[1]),
+                    float(orient_d.GetImaginary()[2]),
+                ),
+            )
+            xformable_person = UsdGeom.Xformable(person_prim)
+            xformable_person.ClearXformOpOrder()
+            xformable_person.AddTranslateOp().Set(Gf.Vec3d(float(person.x), float(person.y), 0.0))
+            xformable_person.AddOrientOp(UsdGeom.XformOp.PrecisionFloat).Set(orient_f)
+            print(
+                f"[people] {person.name} at ({person.x:.2f}, {person.y:.2f}) "
+                f"yaw {person.yaw_deg:.0f} deg -> {person_path}"
+            )
+        except Exception as exc:
+            print(f"[people] warning: could not place {person.name}: {exc}")
 
 # IMPORTANT: policy example uses a faster physics dt (matches the shipped example)
-world = World(stage_units_in_meters=1.0, physics_dt=1/200, rendering_dt=8/200)
+world = World(stage_units_in_meters=1.0, physics_dt=1 / 200, rendering_dt=8 / 200)
 
 # Spawn H1 via the policy wrapper (this adds the robot USD and sets it up)
 from isaacsim.robot.policy.examples.robots import H1FlatTerrainPolicy
 
+H1_USD = assets_root + "/Isaac/Robots/Unitree/H1/h1.usd"
+
 robot_prim_path = "/World/H1_0"
-h1 = H1FlatTerrainPolicy(
-    prim_path=robot_prim_path,
-    name="H1_0",
-    usd_path=H1_USD,
-    position=np.array([-5.0, -5.0, 1.05]),  # matches the example's z to avoid ground penetration
+spawn_position = np.array([args.start_x, args.start_y, 1.05], dtype=np.float32)  # z avoids ground penetration
+spawn_orientation = rot_utils.euler_angles_to_quats(
+    np.array([0.0, 0.0, math.radians(args.start_yaw_deg)], dtype=np.float32), degrees=False
 )
+pose_fixup_needed = False
+try:
+    h1 = H1FlatTerrainPolicy(
+        prim_path=robot_prim_path,
+        name="H1_0",
+        usd_path=H1_USD,
+        position=spawn_position,
+        orientation=spawn_orientation,
+    )
+except TypeError as exc:
+    # This Isaac Sim version's wrapper only takes a position: set the full pose
+    # after h1.initialize() instead (see on_physics_step).
+    print(
+        f"[isaac] warning: H1FlatTerrainPolicy did not accept an orientation ({exc}); "
+        f"setting the spawn pose explicitly after initialize"
+    )
+    h1 = H1FlatTerrainPolicy(
+        prim_path=robot_prim_path,
+        name="H1_0",
+        usd_path=H1_USD,
+        position=spawn_position,
+    )
+    pose_fixup_needed = True
 
-# Base command the policy consumes: [vx, vy, wz]
+# The base pose is required for patrol steering and fall detection.
+if not hasattr(h1.robot, "get_world_pose"):
+    raise RuntimeError(
+        "H1FlatTerrainPolicy.robot has no get_world_pose(); cannot read the base pose for "
+        "patrol/fall detection. Check the policy wrapper API for this Isaac Sim version."
+    )
+
+
+def base_pose():
+    """(x, y, z, (qw, qx, qy, qz)) of the H1 base in world coordinates."""
+    try:
+        position, orientation = h1.robot.get_world_pose()
+    except Exception as exc:
+        raise RuntimeError(f"h1.robot.get_world_pose() failed: {exc}") from exc
+    pos = np.asarray(position, dtype=np.float64).reshape(-1)
+    quat = np.asarray(orientation, dtype=np.float64).reshape(-1)
+    if pos.size < 3 or quat.size < 4:
+        raise RuntimeError(f"unexpected base pose: position={position!r} orientation={orientation!r}")
+    return float(pos[0]), float(pos[1]), float(pos[2]), (
+        float(quat[0]),
+        float(quat[1]),
+        float(quat[2]),
+        float(quat[3]),
+    )
+
+
+def yaw_from_quat(quat_wxyz):
+    w, x, y, z = quat_wxyz
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+_velocity_warned = False
+
+
+def base_velocity():
+    """Measured base (linear, angular) velocity in the world frame; zeros on failure."""
+    global _velocity_warned
+    try:
+        v = np.asarray(h1.robot.get_linear_velocity(), dtype=np.float64).reshape(-1)
+        w = np.asarray(h1.robot.get_angular_velocity(), dtype=np.float64).reshape(-1)
+        if v.size < 3 or w.size < 3:
+            raise ValueError(f"unexpected velocity shapes: {v.shape}, {w.shape}")
+        return v, w
+    except Exception as exc:
+        if not _velocity_warned:
+            print(f"[odom] warning: could not read the base velocity ({exc}); publishing zeros")
+            _velocity_warned = True
+        return np.zeros(3), np.zeros(3)
+
+
+# -----------------------------------------------------------------------------
+# Command filtering / patrol / fall detection state
+# -----------------------------------------------------------------------------
+cmd_limits = CommandLimits()
+cmd_filter = CommandFilter(cmd_limits)
+fall_detector = FallDetector()
+
+pursuit = None
+if route is not None:
+    pursuit = PurePursuit(
+        lookahead=1.0,
+        gain=1.0,
+        turn_in_place_deg=45.0,
+        reach_radius=0.5,
+        speed=route.speed,
+        wz_max=cmd_limits.wz_max,
+    )
+    pursuit.set_path(route.waypoints, route.loop)
+
+node = None  # HumanoidRosNode, created below (the physics callback guards for None)
+
 base_command = np.zeros(3, dtype=np.float32)
-
+last_cmd = (0.0, 0.0, 0.0)
+active_mode = mode
+falls = 0
 first_step = True
 reset_needed = False
+patrol_rejoin = False
+patrol_finished = False
+policy_tick = 0
+sim_time = 0.0  # simulation seconds, updated by the main loop (the callback reads it)
+initial_joint_positions = None  # captured after the first h1.initialize()
+fall_check_resume_t = 0.0  # no fall checks before this sim time (after a reset)
+fall_times = []  # sim times of recent falls (last 60 s)
+repeated_falls_warned = False
+
+
+def reset_robot():
+    """Put the H1 back at its spawn pose.
+
+    ``world.reset(True)`` does not restore the H1 (its SingleArticulation is not
+    a World scene member), so the robot is reset directly. Each step is
+    independent: one failure logs and the rest still run.
+    """
+    global reset_needed, last_cmd, patrol_rejoin, fall_check_resume_t
+
+    joint_pos = getattr(h1, "default_pos", None)
+    if joint_pos is None:
+        joint_pos = initial_joint_positions
+
+    try:
+        h1.robot.set_world_pose(position=spawn_position, orientation=spawn_orientation)
+    except Exception as exc:
+        print(f"[fall] reset: set_world_pose failed: {exc}")
+    if joint_pos is not None:
+        try:
+            h1.robot.set_joint_positions(joint_pos)
+        except Exception as exc:
+            print(f"[fall] reset: set_joint_positions failed: {exc}")
+        try:
+            h1.robot.set_joint_velocities(np.zeros_like(joint_pos))
+        except Exception as exc:
+            print(f"[fall] reset: set_joint_velocities failed: {exc}")
+    try:
+        h1.robot.set_linear_velocity(np.zeros(3))
+    except Exception as exc:
+        print(f"[fall] reset: set_linear_velocity failed: {exc}")
+    try:
+        h1.robot.set_angular_velocity(np.zeros(3))
+    except Exception as exc:
+        print(f"[fall] reset: set_angular_velocity failed: {exc}")
+
+    # Clear the policy's action history so it does not replay the pre-fall command.
+    for attribute in ("_previous_action", "action"):
+        if hasattr(h1, attribute):
+            try:
+                getattr(h1, attribute)[:] = 0.0
+            except Exception as exc:
+                print(f"[fall] reset: could not zero h1.{attribute}: {exc}")
+    if hasattr(h1, "_policy_counter"):
+        try:
+            h1._policy_counter = 0
+        except Exception as exc:
+            print(f"[fall] reset: could not reset h1._policy_counter: {exc}")
+
+    cmd_filter.reset()
+    base_command[:] = 0.0
+    last_cmd = (0.0, 0.0, 0.0)
+    patrol_rejoin = pursuit is not None
+    reset_needed = False
+    fall_check_resume_t = sim_time + 1.0
+
 
 def on_physics_step(step_size: float):
-    global first_step, reset_needed, base_command
+    """Runs every physics step (200 Hz): arbitrate, filter and apply the command."""
+    global first_step, reset_needed, patrol_rejoin, patrol_finished
+    global last_cmd, active_mode, falls, policy_tick, initial_joint_positions
+    global fall_times, repeated_falls_warned
+
     if first_step:
         h1.initialize()
         first_step = False
-    elif reset_needed:
-        world.reset(True)
-        reset_needed = False
-        first_step = True
+        if pose_fixup_needed:
+            try:
+                h1.robot.set_world_pose(position=spawn_position, orientation=spawn_orientation)
+            except Exception as exc:
+                print(f"[isaac] warning: could not apply the spawn pose: {exc}")
+        if initial_joint_positions is None:
+            initial_joint_positions = np.array(h1.robot.get_joint_positions(), copy=True)
+        return
+
+    if reset_needed:
+        # The main loop resets the robot after this step; do not drive it.
+        return
+
+    now = time.monotonic()
+
+    pose = None
+    if pursuit is not None and mode == "patrol":
+        pose = base_pose()  # needed for steering (and reused for the fall check)
+
+    # Teleop has authority for ANY Twist received within --teleop-hold-s (an
+    # all-zero Twist included: it pauses patrol). The receive time stamps the
+    # target, so the 0.5 s watchdog stops the robot after the last message while
+    # patrol stays paused until the hold ends.
+    twist = node.last_twist(args.teleop_hold_s) if node is not None else None
+    if twist is not None:
+        cmd_filter.set_target(twist[0], twist[1], twist[2], twist[3])
+        active_mode = "teleop"
+    elif pursuit is not None and mode == "patrol":
+        if active_mode == "teleop":
+            # Hand back from teleop: rejoin at the nearest waypoint.
+            patrol_rejoin = True
+
+        new_path = node.take_path() if node is not None else None
+        if new_path is not None:
+            # A Path is a loop only when its ends meet within the reach radius.
+            path_loop = (
+                math.hypot(new_path[0][0] - new_path[-1][0], new_path[0][1] - new_path[-1][1])
+                <= pursuit.reach_radius
+            )
+            pursuit.set_path(new_path, path_loop)
+            patrol_rejoin = True
+            patrol_finished = False
+            print(
+                f"[patrol] route replaced by ROS Path ({len(new_path)} waypoints, loop={path_loop})"
+            )
+
+        x, y, _z, quat = pose
+        if patrol_rejoin:
+            index = nearest_waypoint_index(pursuit.points, x, y)
+            pursuit.set_path(pursuit.points, pursuit.loop, start_index=index)
+            patrol_rejoin = False
+            print(f"[patrol] rejoined route at waypoint {index}")
+
+        vx_cmd, wz_cmd, done = pursuit.step(x, y, yaw_from_quat(quat))
+        if done and not patrol_finished:
+            print("[patrol] route finished")
+            patrol_finished = True
+        cmd_filter.set_target(vx_cmd, 0.0, wz_cmd, now)
+        active_mode = "patrol"
     else:
-        # Policy-controlled locomotion
-        h1.forward(step_size, base_command)
+        cmd_filter.set_target(0.0, 0.0, 0.0, now)
+        active_mode = mode
+
+    if pursuit is None and node is not None and node.take_path() is not None:
+        node.get_logger().warning(
+            "Path input on --path-topic needs --route; ignoring", throttle_duration_sec=5.0
+        )
+
+    vx, vy, wz = cmd_filter.update(step_size, now)
+    last_cmd = (vx, vy, wz)
+    base_command[:] = (vx, vy, wz)
+    h1.forward(step_size, base_command)
+
+    # Fall check at the policy rate (every 4 physics steps = 50 Hz).
+    policy_tick += 1
+    if policy_tick % 4 == 0 and sim_time >= fall_check_resume_t:
+        check = pose if pose is not None else base_pose()
+        if fall_detector.is_fallen(check[2], check[3]):
+            falls += 1
+            fall_times[:] = [t for t in fall_times if sim_time - t <= 60.0]
+            fall_times.append(sim_time)
+            if len(fall_times) > 5:
+                if not repeated_falls_warned:
+                    print("[fall] repeated falls; check the route/terrain")
+                    repeated_falls_warned = True
+                if falls % 10 == 0:
+                    print(f"[fall] detection #{falls}: base z={check[2]:.2f} m; resetting to start pose")
+            else:
+                print(f"[fall] detection #{falls}: base z={check[2]:.2f} m; resetting to start pose")
+            cmd_filter.reset()
+            base_command[:] = 0.0
+            last_cmd = (0.0, 0.0, 0.0)
+            reset_needed = True
+
 
 world.reset()
 world.add_physics_callback("policy_step", callback_fn=on_physics_step)
 
-import omni.usd
-from pxr import Usd, UsdGeom, Gf, Sdf  # IMPORTANT: import AFTER SimulationApp is running
-
-# Camera mount: child prim under humanoid head so it follows humanoid head motion
-stage = omni.usd.get_context().get_stage()
-
+# -----------------------------------------------------------------------------
+# Camera mount: child prim under the humanoid head so it follows head motion
+# -----------------------------------------------------------------------------
 humanoid_root_path = robot_prim_path
 humanoid_prim = stage.GetPrimAtPath(humanoid_root_path)
 
 if not humanoid_prim or not humanoid_prim.IsValid():
     print(f"[error] Prim not found or invalid: {humanoid_root_path}")
 else:
-    print(f"[humanoid] root: {humanoid_prim.GetPath()}")
-    # Traverse all prims under the humanoid root using Usd.PrimRange
-    for prim in Usd.PrimRange(humanoid_prim):
-        print(f"[humanoid] {prim.GetPath()}")
+    prim_count = sum(1 for _ in Usd.PrimRange(humanoid_prim))
+    print(f"[humanoid] root: {humanoid_prim.GetPath()} ({prim_count} prims)")
 
 cam_mount_parent = f"{robot_prim_path}/d435_rgb_module_link"
 cam_mount_path = f"{cam_mount_parent}/eye_mount"
@@ -344,6 +726,8 @@ xformable.ClearXformOpOrder()
 
 # Set a clean local transform (meters)
 xform_api.SetTranslate(Gf.Vec3d(0.03, 0.0, 0.02))
+# No rotation on the mount: its axes are not x-forward (a +Y rotation here rolled the view). The pitch is
+# applied in the camera's own frame below.
 xform_api.SetRotate(Gf.Vec3f(0.0, 0.0, 0.0))
 xform_api.SetScale(Gf.Vec3f(1.0, 1.0, 1.0))
 
@@ -351,11 +735,12 @@ xform_api.SetScale(Gf.Vec3f(1.0, 1.0, 1.0))
 camera = Camera(
     prim_path=cam_mount_path + "/rgb",
     resolution=(args.width, args.height),
-    frequency=args.publish_hz*2,  # Run faster than publish rate for freshness
+    frequency=max(args.publish_hz * 2.0, 1.0),  # faster than publish rate for freshness
 )
 camera.initialize()
 for _ in range(3):
-    world.step(render=True)
+    world.step(render=False)
+    world.render()
 
 q = np.array([0.5, -0.5, 0.5, -0.5], dtype=np.float32)
 qw, qx, qy, qz = float(q[0]), float(q[1]), float(q[2]), float(q[3])
@@ -376,6 +761,15 @@ roll_quat_f = Gf.Quatf(
 # Compose (order matters; this applies roll after current orientation)
 q_fixed_gf = q_gf * roll_quat_f
 
+# --camera-pitch-deg: rotate about the camera's own +Y (camera_axes="world": x forward, y left, z up).
+# Composed on the right, so it is intrinsic: positive tilts the view down without rolling it.
+pitch_quat_d = Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), float(args.camera_pitch_deg)).GetQuat()
+pitch_quat_f = Gf.Quatf(
+    float(pitch_quat_d.GetReal()),
+    Gf.Vec3f(*(float(v) for v in pitch_quat_d.GetImaginary())),
+)
+q_fixed_gf = q_fixed_gf * pitch_quat_f
+
 camera.set_local_pose(
     translation=[0.0, 0.0, 0.0],
     orientation=[
@@ -387,7 +781,6 @@ camera.set_local_pose(
     camera_axes="world",
 )
 
-import math
 w, h = args.width, args.height
 
 target_fov_deg = 130.0
@@ -416,105 +809,65 @@ if camera_prim.IsValid():
     camera_prim.CreateAttribute("postProcess:filmGrain:enabled", Sdf.ValueTypeNames.Bool).Set(False)
 
 # -----------------------------------------------------------------------------
-# ROS2SubscribeTwist graph (teleop via Isaac Sim ROS2 bridge node)
-# -----------------------------------------------------------------------------
-GRAPH_PATH = "/ActionGraph"
-
-keys = og.Controller.Keys
-try:
-    og.Controller.edit(
-        {"graph_path": GRAPH_PATH, "evaluator_name": "push"},
-        {
-            keys.CREATE_NODES: [
-                ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
-                ("SubTwist", "isaacsim.ros2.bridge.ROS2SubscribeTwist"),
-            ],
-            keys.CONNECT: [
-                ("OnPlaybackTick.outputs:tick", "SubTwist.inputs:execIn"),
-            ],
-            keys.SET_VALUES: [
-                ("SubTwist.inputs:topicName", args.cmd_vel_topic),
-                ("SubTwist.inputs:queueSize", 1),
-            ],
-        },
-    )
-except Exception:
-    # Backward compatibility for older extension name (pre-5.x)
-    og.Controller.edit(
-        {"graph_path": GRAPH_PATH, "evaluator_name": "push"},
-        {
-            keys.CREATE_NODES: [
-                ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
-                ("SubTwist", "omni.isaac.ros2_bridge.ROS2SubscribeTwist"),
-            ],
-            keys.CONNECT: [
-                ("OnPlaybackTick.outputs:tick", "SubTwist.inputs:execIn"),
-            ],
-            keys.SET_VALUES: [
-                ("SubTwist.inputs:topicName", args.cmd_vel_topic),
-                ("SubTwist.inputs:queueSize", 1),
-            ],
-        },
-    )
-
-lin_attr = og.Controller.attribute(f"{GRAPH_PATH}/SubTwist.outputs:linearVelocity")
-ang_attr = og.Controller.attribute(f"{GRAPH_PATH}/SubTwist.outputs:angularVelocity")
-
-# -----------------------------------------------------------------------------
-# Start ROS2 publisher + run loop
+# Start ROS 2 node + run loop
 # -----------------------------------------------------------------------------
 rclpy.init(args=None)
-cam_pub = CompressedCamPublisher(args.image_topic, args.frame_id, args.jpeg_quality)
+node = HumanoidRosNode(
+    cmd_vel_topic=args.cmd_vel_topic,
+    image_topic=args.image_topic,
+    odom_topic=args.odom_topic,
+    path_topic=args.path_topic,
+    frame_id=args.frame_id,
+    jpeg_quality=args.jpeg_quality,
+)
 
 timeline = omni.timeline.get_timeline_interface()
 timeline.play()
 
-publish_period = 1.0 / max(args.publish_hz, 1e-6)
-last_pub_t = 0.0
-sim_t = 0.0
+physics_dt = world.get_physics_dt()
 
-# Warm up a few frames for rendering
+# Warm up: step physics (no render), then render a few frames
 for _ in range(10):
-    world.step(render=True)
+    world.step(render=False)
+for _ in range(3):
+    world.render()
+
+image_clock = FrameClock(max(args.publish_hz, 1e-6))
+odom_clock = FrameClock(20.0)
+pacer = RealTimePacer()
+rtf_meter = RtfMeter(window_s=10.0)
+
+sim_t = 0.0
+frames_since_log = 0
+last_log_wall = time.monotonic()
 
 print("[isaac] running. Topics:")
 print(f"  cmd_vel (Twist sub): {args.cmd_vel_topic}")
 print(f"  camera (CompressedImage pub): {args.image_topic}")
+if ROS_NAV_AVAILABLE:
+    print(f"  odometry (Odometry pub): {args.odom_topic}")
+    print(f"  tf (odom -> base_link): /tf")
+    print(f"  path (Path sub): {args.path_topic}")
+print(f"  mode: {mode}  scene: {args.scene}  render-preset: {args.render_preset}")
 print("CTRL+C to stop.")
 
 try:
     while simulation_app.is_running():
-        should_render = (sim_t - last_pub_t) >= publish_period
+        # Exactly one physics step per iteration: keep time accounting honest.
+        world.step(render=False)
+        sim_t += physics_dt
+        sim_time = sim_t
 
-        world.step(render=should_render)
+        # A fall detected in the physics callback is reset here, outside the
+        # callback (world.reset(True) does not restore the H1).
+        if reset_needed:
+            reset_robot()
 
-        dt = world.get_physics_dt()
-        sim_t += dt
+        rclpy.spin_once(node, timeout_sec=0.0)
 
-        # Read Twist outputs from the ROS2 bridge node
-        try:
-            lin = np.array(lin_attr.get(), dtype=np.float64)  # [vx, vy, vz]
-            ang = np.array(ang_attr.get(), dtype=np.float64)  # [wx, wy, wz]
-        except Exception:
-            lin = np.zeros(3)
-            ang = np.zeros(3)
-
-        vx, vy = float(lin[0]), float(lin[1])
-        wz = float(ang[2])
-
-        # Map cmd_vel -> policy base_command: [vx, vy, wz]
-        # Keep it conservative; you can raise limits after it behaves.
-        vx = float(lin[0])
-        vy = float(lin[1])
-        wz = float(ang[2])
-
-        base_command[:] = np.array([vx, vy, wz], dtype=np.float32)
-
-        # Publish JPEG CompressedImage at throttled rate
-        if should_render:
-            # render just-in-time so camera has a fresh frame
-            world.step(render=True)
-
+        if image_clock.due(sim_t):
+            # Render just-in-time so the camera has a fresh frame, then publish.
+            world.render()
             rgba = camera.get_rgba()
             if rgba is not None and hasattr(rgba, "shape") and rgba.size > 0:
                 rgb = rgba[..., :3]
@@ -527,21 +880,47 @@ try:
                     else:
                         rgb = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
 
-                t0 = time.perf_counter()
-                cam_pub.publish_rgb(rgb)
-                t1 = time.perf_counter()
-                print(f"[pub] t={sim_t:.2f}, encode={1000*(t1-t0):.1f}ms")
+                node.publish_image(rgb)
+                frames_since_log += 1
+            image_clock.mark(sim_t)
 
-            last_pub_t = sim_t
+        if ROS_NAV_AVAILABLE and odom_clock.due(sim_t):
+            bx, by, bz, bquat = base_pose()
+            # Publish the measured velocity (world frame -> body frame), not the command.
+            v, w = base_velocity()
+            yaw = yaw_from_quat(bquat)
+            vx_b = math.cos(yaw) * v[0] + math.sin(yaw) * v[1]
+            vy_b = -math.sin(yaw) * v[0] + math.cos(yaw) * v[1]
+            node.publish_odom(bx, by, bz, bquat, vx_b, vy_b, w[2])
+            node.publish_tf(bx, by, bz, bquat)
+            odom_clock.mark(sim_t)
 
-        # No subscriptions in rclpy here, but this keeps rclpy happy in long runs
-        rclpy.spin_once(cam_pub, timeout_sec=0.0)
+        # Pace: never let simulation time outrun wall time.
+        wall_t = time.monotonic()
+        sleep_s = pacer.sleep_needed(sim_t, wall_t)
+        if sleep_s > 0.0:
+            time.sleep(min(sleep_s, 0.05))
+
+        rtf = rtf_meter.update(sim_t, wall_t)
+        if wall_t - last_log_wall >= 10.0:
+            window = wall_t - last_log_wall
+            rtf_text = f"{rtf:.2f}" if rtf is not None else "n/a"
+            waypoint_text = str(pursuit.segment_index) if pursuit is not None else "-"
+            print(
+                f"[stats] t={sim_t:7.1f}s rtf={rtf_text} "
+                f"img={frames_since_log / window:4.1f}fps mode={active_mode} "
+                f"cmd=({last_cmd[0]:+.2f},{last_cmd[1]:+.2f},{last_cmd[2]:+.2f}) "
+                f"wp={waypoint_text} falls={falls}"
+            )
+            frames_since_log = 0
+            last_log_wall = wall_t
 
 except KeyboardInterrupt:
     pass
 finally:
     try:
-        cam_pub.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.shutdown()
     except Exception:
         pass

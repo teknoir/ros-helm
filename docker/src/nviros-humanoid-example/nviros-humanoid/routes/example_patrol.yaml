@@ -1,0 +1,29 @@
+# Example patrol route for the humanoid example.
+#
+# Meant for --scene flat_grid (the empty grid around the default start -5,-5).
+# Warehouse routes must come from the occupancy map tool
+# (export_occupancy_map.py) plus a planner; do not hand-place waypoints inside
+# the warehouse scene.
+#
+# Run:
+#   ./python.sh .../warehouse_humanoid_ros2_teleop.py \
+#       --mode patrol --scene flat_grid --route routes/example_patrol.yaml
+#
+# Schema: frame (world), loop (bool), speed [m/s, 0.1..0.8],
+#         waypoints [{x, y}, ...] (>= 2), people [{name, x, y, yaw_deg}, ...]
+frame: world
+loop: true
+speed: 0.7
+
+waypoints:
+  - {x: -5.0, y: -5.0}
+  - {x: 0.0, y: -5.0}
+  - {x: 0.0, y: 0.0}
+  - {x: -5.0, y: 0.0}
+
+# Static characters for the camera / NVR to detect, ~1.5 m outside the
+# rectangle edges, facing inwards.
+people:
+  - {name: F_Business_02, x: -2.5, y: -6.5, yaw_deg: 90}
+  - {name: male_adult_construction_01_new, x: 1.5, y: -2.5, yaw_deg: 180}
+  - {name: female_adult_police_01_new, x: -2.5, y: 1.5, yaw_deg: 270}
