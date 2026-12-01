@@ -38,6 +38,7 @@ defaults:
 
   volumeMounts: []
   volumes: []
+  env: []
 
   # Hidden settings for ROS instances
 
@@ -50,7 +51,26 @@ defaults:
   # superClient can be used to set the ROS_SUPER_CLIENT environment variable
   # e.g., superClient: "TRUE"
 
+  # workspaceVolume controls the shared /ros_ws hostPath volume (default true).
+  # It is mounted into every artifact init container and the ros container.
+  # Set it to false if you already mount your own volume at /ros_ws.
+  # e.g., workspaceVolume: false
+
+  # fastddsBuiltinTransports overrides FASTDDS_BUILTIN_TRANSPORTS for one
+  # instance (default "SHM" for nviros, "UDPv4" for plain ROS). An nviros pod
+  # that must talk to ROS pods in other pods (hostNetwork: false) needs
+  # "UDPv4": SHM only reaches processes sharing the same host IPC namespace.
+  # e.g., fastddsBuiltinTransports: UDPv4
+
+  # env adds extra environment variables (k8s EnvVar objects) to the ros
+  # container. Do not repeat a name the chart already sets (e.g. ROS_DOMAIN_ID
+  # or FASTDDS_BUILTIN_TRANSPORTS); use the dedicated keys instead.
+  # e.g., env:
+  #         - name: MY_VAR
+  #           value: "my-value"
+
   # artifacts can be used to specify init containers for pre-loading data
+  # (fields: name, image, tag, commands). They mount the workspace at /ros_ws.
   # e.g., artifacts:
   #         - name: custom-artifact
   #           image: us-docker.pkg.dev/teknoir/gcr.io/custom-artifact

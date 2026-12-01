@@ -70,8 +70,8 @@ spec:
         nodeSelector:
           node-role: sim
         image:
-          registry: us-docker.pkg.dev/teknoir/gcr.io/nviros-humanoid
-          tag: jazzy-20260205-154417    
+          repository: us-docker.pkg.dev/teknoir/gcr.io/nviros-humanoid
+          tag: jazzy-20260205-154417
         nviros: true
         commands:
           - ./runheadless.sh -v
