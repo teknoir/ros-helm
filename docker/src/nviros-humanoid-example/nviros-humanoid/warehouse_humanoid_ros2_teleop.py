@@ -27,8 +27,10 @@ See README.md in the example folder for all arguments and the route schema.
 import argparse
 import math
 import os
+import socket
 import sys
 import time
+import traceback
 
 import cv2
 import numpy as np
@@ -52,6 +54,12 @@ from scene_cameras import (  # noqa: E402
     forward_vector,
 )
 from scenes import scene_usd  # noqa: E402
+from sim_metrics import (  # noqa: E402
+    MetricsPublisher,
+    SimTelemetry,
+    route_position,
+    tilt_degrees,
+)
 
 # -----------------------------------------------------------------------------
 # Parse args (before SimulationApp: the render preset changes its config)
@@ -103,6 +111,26 @@ parser.add_argument("--no-people", action="store_true", help="do not spawn the r
 parser.add_argument(
     "--no-scene-cameras", action="store_true", help="do not create the route's fixed scene cameras"
 )
+parser.add_argument(
+    "--metrics-mqtt-host",
+    default="",
+    help="MQTT broker for platform metrics; empty (the default) disables metrics",
+)
+parser.add_argument("--metrics-mqtt-port", type=int, default=1883, help="metrics MQTT broker port")
+parser.add_argument(
+    "--metrics-topic",
+    default="toe/state/sim/humanoid",
+    help="MQTT topic for the Metrics document",
+)
+parser.add_argument(
+    "--metrics-interval",
+    type=float,
+    default=5.0,
+    help="republish the metrics every this many wall seconds (the platform keeps 90 s)",
+)
+parser.add_argument("--metrics-robot", default="", help="metrics label robot=<name>")
+parser.add_argument("--metrics-node", default="", help="metrics label node=<name>")
+parser.add_argument("--metrics-node-role", default="", help="metrics label node_role=<role>")
 args, _unknown = parser.parse_known_args()
 _ignored_args = [arg for arg in _unknown if not arg.startswith("--/")]  # "--/" = Kit settings
 if _ignored_args:
@@ -559,6 +587,12 @@ fall_check_resume_t = 0.0  # no fall checks before this sim time (after a reset)
 fall_times = []  # sim times of recent falls (last 60 s)
 repeated_falls_warned = False
 
+# Platform metrics (--metrics-mqtt-host): the model and publisher are created
+# just before the run loop; the callbacks guard for None while they are off.
+metrics_enabled = bool(args.metrics_mqtt_host)
+telemetry = None  # SimTelemetry
+publisher = None  # MetricsPublisher
+
 
 def reset_robot():
     """Put the H1 back at its spawn pose.
@@ -614,6 +648,9 @@ def reset_robot():
     patrol_rejoin = pursuit is not None
     reset_needed = False
     fall_check_resume_t = sim_time + 1.0
+
+    if telemetry is not None:
+        telemetry.on_reset()
 
 
 def on_physics_step(step_size: float):
@@ -704,6 +741,8 @@ def on_physics_step(step_size: float):
         check = pose if pose is not None else base_pose()
         if fall_detector.is_fallen(check[2], check[3]):
             falls += 1
+            if telemetry is not None:
+                telemetry.on_fall(sim_time)
             fall_times[:] = [t for t in fall_times if sim_time - t <= 60.0]
             fall_times.append(sim_time)
             if len(fall_times) > 5:
@@ -956,6 +995,42 @@ odom_clock = FrameClock(20.0)
 pacer = RealTimePacer()
 rtf_meter = RtfMeter(window_s=10.0)
 
+# Sim metrics: a 20 Hz tick in sim time and a publish every --metrics-interval
+# of wall time. Both are guarded in the run loop so they never stop or slow the
+# physics loop; with no --metrics-mqtt-host none of this runs.
+metrics_clock = FrameClock(20.0)
+metrics_latest = {
+    "x": 0.0,
+    "y": 0.0,
+    "z": 0.0,
+    "yaw": 0.0,
+    "tilt": 0.0,
+    "speed": 0.0,
+    "progress": 0.0,
+    "cross": 0.0,
+    "segment": 0,
+}
+metrics_frames = 0  # head frames published since the last snapshot
+metrics_tick_failures = 0
+metrics_snapshot_failures = 0
+metrics_tick_warned = False
+metrics_snapshot_warned = False
+last_metrics_wall = time.monotonic()
+last_segment = None
+if metrics_enabled:
+    telemetry = SimTelemetry()
+    publisher = MetricsPublisher(
+        args.metrics_mqtt_host,
+        args.metrics_mqtt_port,
+        args.metrics_topic,
+        f"sim-humanoid-{socket.gethostname()}"[:23],
+    )
+    publisher.start()
+    print(
+        f"[metrics] publishing to mqtt://{args.metrics_mqtt_host}:{args.metrics_mqtt_port} "
+        f"topic {args.metrics_topic} every {args.metrics_interval:g}s wall"
+    )
+
 sim_t = 0.0
 frames_since_log = 0
 last_log_wall = time.monotonic()
@@ -998,6 +1073,7 @@ try:
             if rgb is not None:
                 node.publish_image(rgb)
                 frames_since_log += 1
+                metrics_frames += 1
             image_clock.mark(sim_t)
 
         for scene_runtime in scene_due:
@@ -1019,6 +1095,43 @@ try:
             node.publish_tf(bx, by, bz, bquat)
             odom_clock.mark(sim_t)
 
+        # Metrics pose/route tick at 20 Hz sim time (independent of ROS).
+        if metrics_enabled and metrics_clock.due(sim_t):
+            try:
+                mx, my, mz, mquat = base_pose()
+                mv, _mw = base_velocity()
+                mspeed = math.hypot(float(mv[0]), float(mv[1]))
+                msegment = pursuit.segment_index if pursuit is not None else 0
+                if pursuit is not None:
+                    mprogress, mcross, _mroute_len = route_position(
+                        pursuit.points, pursuit.loop, msegment, mx, my
+                    )
+                    # The follower wraps from the last segment back to 0 once per lap.
+                    if pursuit.loop and last_segment == len(pursuit.points) - 1 and msegment == 0:
+                        telemetry.on_loop(sim_t)
+                else:
+                    mprogress, mcross = 0.0, 0.0
+                last_segment = msegment
+                telemetry.on_tick(sim_t, mx, my, mspeed, mcross)
+                metrics_latest.update(
+                    x=mx,
+                    y=my,
+                    z=mz,
+                    yaw=yaw_from_quat(mquat),
+                    tilt=tilt_degrees(mquat),
+                    speed=mspeed,
+                    progress=mprogress,
+                    cross=mcross,
+                    segment=msegment,
+                )
+            except Exception:
+                metrics_tick_failures += 1
+                if not metrics_tick_warned:
+                    traceback.print_exc()
+                    metrics_tick_warned = True
+            finally:
+                metrics_clock.mark(sim_t)
+
         # Pace: never let simulation time outrun wall time.
         wall_t = time.monotonic()
         sleep_s = pacer.sleep_needed(sim_t, wall_t)
@@ -1036,20 +1149,71 @@ try:
                     f"{scene_runtime.spec.name}:{scene_runtime.frames / window:.1f}"
                     for scene_runtime in scene_cameras
                 )
+            metrics_text = f" metrics={publisher.sent}" if publisher is not None else ""
             print(
                 f"[stats] t={sim_t:7.1f}s rtf={rtf_text} "
                 f"img={frames_since_log / window:4.1f}fps mode={active_mode} "
                 f"cmd=({last_cmd[0]:+.2f},{last_cmd[1]:+.2f},{last_cmd[2]:+.2f}) "
-                f"wp={waypoint_text} falls={falls}{scene_text}"
+                f"wp={waypoint_text} falls={falls}{metrics_text}{scene_text}"
             )
             frames_since_log = 0
             for scene_runtime in scene_cameras:
                 scene_runtime.frames = 0
             last_log_wall = wall_t
 
+        # Publish the Metrics document every --metrics-interval of wall time.
+        if metrics_enabled and (wall_t - last_metrics_wall) >= args.metrics_interval:
+            try:
+                elapsed = wall_t - last_metrics_wall
+                image_fps = (metrics_frames / elapsed) if elapsed > 1e-6 else 0.0
+                rows = telemetry.snapshot(
+                    sim_t=sim_t,
+                    x=metrics_latest["x"],
+                    y=metrics_latest["y"],
+                    yaw=metrics_latest["yaw"],
+                    z=metrics_latest["z"],
+                    tilt_deg=metrics_latest["tilt"],
+                    speed_mps=metrics_latest["speed"],
+                    cmd_vx=last_cmd[0],
+                    mode=active_mode,
+                    reset_needed=reset_needed,
+                    patrol_finished=patrol_finished,
+                    segment_index=metrics_latest["segment"],
+                    progress_percent=metrics_latest["progress"],
+                    cross_track_m=metrics_latest["cross"],
+                    rtf=rtf,
+                    image_fps=image_fps,
+                    recent_falls_60s=len(fall_times),
+                )
+                publisher.submit(
+                    telemetry.document(
+                        rows,
+                        {
+                            "robot": args.metrics_robot,
+                            "node": args.metrics_node,
+                            "node_role": args.metrics_node_role,
+                        },
+                    )
+                )
+            except Exception:
+                metrics_snapshot_failures += 1
+                if not metrics_snapshot_warned:
+                    traceback.print_exc()
+                    metrics_snapshot_warned = True
+            finally:
+                # Also after a failure: try again next interval, not on every physics step.
+                metrics_frames = 0
+                last_metrics_wall = wall_t
+
 except KeyboardInterrupt:
     pass
 finally:
+    if publisher is not None:
+        try:
+            publisher.close()
+        except Exception:
+            pass
+
     try:
         if node is not None:
             node.destroy_node()

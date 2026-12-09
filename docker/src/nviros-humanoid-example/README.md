@@ -11,6 +11,7 @@ Files in `nviros-humanoid/`:
 | `warehouse_humanoid_ros2_teleop.py` | Main script: scene, robot, camera, ROS 2 node, control loop |
 | `humanoid_control.py` | Command clamp/deadband/slew filter, watchdog, fall detector, pacer, frame clock |
 | `path_follower.py` | Route loading/validation and the pure-pursuit follower |
+| `sim_metrics.py` | Platform metrics: MQTT publisher, route geometry and the telemetry/energy model |
 | `scene_cameras.py` | Route `cameras` parsing/validation and the fixed-camera pose math |
 | `scenes.py` | Scene USD path helper shared by the main script and the map exporter |
 | `export_occupancy_map.py` | Offline 2D occupancy map export (for planning patrol routes) |
@@ -80,6 +81,13 @@ also the working directory for the script, so relative paths resolve there:
 | `--teleop-hold-s` | 3.0 | How long any Twist (zero included) keeps teleop in control over patrol |
 | `--no-people` | off | Do not spawn the route's static people |
 | `--no-scene-cameras` | off | Do not create the route's fixed scene cameras |
+| `--metrics-mqtt-host` | empty (metrics off) | MQTT broker that receives the platform metrics |
+| `--metrics-mqtt-port` | 1883 | Metrics MQTT broker port |
+| `--metrics-topic` | `toe/state/sim/humanoid` | MQTT topic for the `Metrics` document |
+| `--metrics-interval` | 5.0 | Republish interval in wall seconds |
+| `--metrics-robot` | empty | Metrics label `robot=<name>` (empty: omitted) |
+| `--metrics-node` | empty | Metrics label `node=<name>` (empty: omitted) |
+| `--metrics-node-role` | empty | Metrics label `node_role=<role>` (empty: omitted) |
 
 ### Topics
 
@@ -195,6 +203,57 @@ GPU time on every render even when its `publish_hz` is lower than the head camer
 - Routes for the warehouse must be planned from the occupancy map (below), not
   hand-placed. `routes/example_patrol.yaml` is a flat-grid demo route.
 
+## Telemetry (platform metrics)
+
+With `--metrics-mqtt-host` set, the simulation publishes its own state as `teknoir.org/v1`
+`Metrics` documents (MQTT 3.1.1, QoS 0, not retained) every `--metrics-interval` wall
+seconds to `--metrics-topic` (`toe/state/sim/humanoid` by default) on the robot's edge
+broker — `mqtt.kube-system.svc.cluster.local:1883`, anonymous, plain TCP. The platform
+keeps 90 s of history, so the document is republished well within that window. Without
+`--metrics-mqtt-host` metrics are off and the script behaves exactly as before.
+
+`--metrics-robot`, `--metrics-node` and `--metrics-node-role` become the `robot`, `node`
+and `node_role` labels on every metric.
+
+| Metric | Meaning |
+|---|---|
+| `robot_pose_x`, `robot_pose_y`, `robot_pose_theta` (`frame=world`) | Base position (m) and heading (rad) from Isaac Sim |
+| `robot_speed_mps` | Measured planar base speed |
+| `robot_mode` (`mode=PATROL\|TELEOP\|RECOVERING\|DONE\|IDLE`) | 1 for the current mode and 0 for the others |
+| `robot_task_progress_percent` (`task=patrol-warehouse`) | Progress along the patrol loop |
+| `robot_task_quality_percent` | 100 less path-tracking error and recent falls (amber on the platform below 80) |
+| `robot_faults_active` | Number of active faults |
+| `robot_fault_active` (`fault=FALL\|REPEATED_FALLS\|SIM_SLOW`) | A fall in the last 30 s sim time; more than 5 falls in 60 s; real-time factor below 0.8 |
+| `robot_battery_soc_percent` | State of charge from the energy model (see below) |
+| `robot_battery_voltage_volts` | `54.4 + 12.8 * soc / 100` (16S Li-ion) |
+| `robot_battery_charging` | Always 0: the sim never charges |
+| `robot_falls_total`, `robot_resets_total`, `robot_battery_swaps_total` | Counters |
+| `robot_distance_travelled_meters_total` | Planar distance travelled (a jump over 2 m after a reset is not travel) |
+| `robot_route_loops_total` | Completed patrol loops |
+| `robot_waypoint_index` | Current pure-pursuit segment |
+| `robot_tracking_error_meters` | Distance from the planned path |
+| `robot_base_height_meters`, `robot_base_tilt_degrees` | Fall detection inputs (fall below 0.6 m, above 45°) |
+| `robot_cmd_speed_mps` | Commanded forward speed |
+| `robot_sim_real_time_factor` | Sim seconds per wall second (1.0 = real time); omitted until known |
+| `robot_sim_image_fps` | Head camera frames published per second |
+
+**The battery values come from a model, not from a measurement:** the H1's 864 Wh pack
+drawn at `120 W + 300 W * |speed|` over sim time (about 2.6 h at 0.7 m/s). Below 20 %
+state of charge the pack is swapped at the next completed loop.
+
+Example for `vision-station-01` on the `teknoir-master` node:
+
+```sh
+./python.sh /ros_ws/teknoir-artifacts/nviros-humanoid/warehouse_humanoid_ros2_teleop.py \
+    --mode patrol --route routes/warehouse_patrol.yaml --scene full_warehouse \
+    --metrics-mqtt-host mqtt.kube-system.svc.cluster.local --metrics-mqtt-port 1883 \
+    --metrics-robot vision-station-01 --metrics-node teknoir-master --metrics-node-role vision
+```
+
+Metrics never stop or slow the physics loop: the 20 Hz sampling and the snapshot are
+each wrapped so a failure is printed once and then only counted, and the publisher
+reconnects in its own daemon thread with a backoff.
+
 ## Render presets
 
 - `fast` (default): `RaytracedLighting` renderer; disables reflections, indirect
@@ -239,5 +298,6 @@ uvx --with pyyaml pytest -q tests
 python3 -m py_compile nviros-humanoid/*.py
 ```
 
-The tests cover `humanoid_control.py`, `path_follower.py` and `scene_cameras.py` only
-(no Isaac Sim, no ROS).
+The tests cover `humanoid_control.py`, `path_follower.py`, `scene_cameras.py` and
+`sim_metrics.py` only (no Isaac Sim, no ROS; the MQTT publisher is tested against a
+local socket server).
