@@ -1,0 +1,34 @@
+name: image-kitti-bag
+
+# Public image: ghcr.io/teknoir/ros-helm/kitti-bag:sha-<8> (plus :<tag> on v* tags).
+# Split from image.yml with a path filter so the 1.5 GB KITTI download and bag conversion
+# run only when the kitti-bag recipe changes or via manual dispatch.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/bags/kitti-bag/**'
+      - '.github/workflows/image-kitti-bag.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: image-kitti-bag-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  image-ros-helm-kitti-bag:
+    uses: teknoir/ci-workflows/.github/workflows/image.yml@main
+    with:
+      image: ros-helm/kitti-bag
+      context: docker/bags/kitti-bag
+      file: docker/bags/kitti-bag/Dockerfile
+      platforms: linux/amd64,linux/arm64/v8
+      visibility: public
+      runs-on: ubuntu-latest
+      timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write

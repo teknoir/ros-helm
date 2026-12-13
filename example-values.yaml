@@ -16,11 +16,11 @@ instances:
         nodePort: 31765
   - name: play-kitti-bag
     commands:
-      - ros2 bag play bags/kitti_2011_09_26_drive_0002_synced_rosbag_v2 --loop
+      - ros2 bag play bags/kitti --loop --disable-keyboard-controls --read-ahead-queue-size 100
     artifacts:
       - name: kitti-bag
-        image: us-docker.pkg.dev/teknoir/gcr.io/ros-kitti-bag
-        tag: jazzy-20260125-212526
+        image: ghcr.io/teknoir/ros-helm/kitti-bag
+        tag: sha-00000000
 
   - name: turtlebot3-simulation
     commands:
