@@ -6,6 +6,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY ros_rtsp_bridge /opt/ros-rtsp-bridge/ros_rtsp_bridge
+COPY ros_metrics_bridge /opt/ros-rtsp-bridge/ros_metrics_bridge
 
 ENV PYTHONPATH=/opt/ros-rtsp-bridge
 
