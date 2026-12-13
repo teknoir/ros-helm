@@ -46,7 +46,7 @@ spec:
         artifacts:
           - name: kitti-bag
             image: ghcr.io/teknoir/ros-helm/kitti-bag
-            tag: sha-00000000
+            tag: sha-00000000 # sha-<8> published by image-kitti-bag.yml
     
       - name: turtlebot3-simulation
         nodeSelector:

@@ -1,5 +1,6 @@
 # Generated from charts/ci/files/repos/ros-helm.yaml on 2026-11-23 by plans/cicd/migrate/gen_callers.py
 # Edit freely afterwards; re-running the generator overwrites this file.
+# Note: image-ros-helm-kitti-bag moved to .github/workflows/image-kitti-bag.yml (path-filtered).
 name: image
 
 # Public image: ghcr.io/teknoir/<image>:sha-<8>, plus :<tag> for a v* tag on

@@ -1,6 +1,6 @@
 name: image-kitti-bag
 
-# Public image: ghcr.io/teknoir/ros-helm/kitti-bag:sha-<8> (plus :<tag> on v* tags).
+# Public image: ghcr.io/teknoir/ros-helm/kitti-bag:sha-<8>.
 # Split from image.yml with a path filter so the 1.5 GB KITTI download and bag conversion
 # run only when the kitti-bag recipe changes or via manual dispatch.
 
@@ -29,6 +29,7 @@ jobs:
       visibility: public
       runs-on: ubuntu-latest
       timeout-minutes: 90
+      pre-build: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
     permissions:
       contents: read
       packages: write
