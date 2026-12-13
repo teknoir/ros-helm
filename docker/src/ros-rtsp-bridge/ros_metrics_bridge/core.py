@@ -567,6 +567,7 @@ class RosMetricsState:
                 )
             )
             if stale:
+                self._rtf = None
                 self._rtf_prev = None
             elif self._rtf is not None:
                 rows.append(

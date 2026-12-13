@@ -851,9 +851,9 @@ def test_state_rtf_omitted_while_stale():
     stale_rows = state.snapshot(12.0)
     assert _row(stale_rows, "robot_fault_active", fault=DATA_STALE) == 1.0
     assert "robot_replay_real_time_factor" not in _ids(stale_rows)
-    # Resuming re-seeds RTF rather than averaging across the stall.
+    # Resuming re-seeds RTF without flashing the pre-stall value on the first tick.
     state.on_speed(1005.5, 13.0, 5.0, 0.0, 0.0)
-    state.snapshot(13.0)
+    assert "robot_replay_real_time_factor" not in _ids(state.snapshot(13.0))
     state.on_speed(1010.5, 18.0, 5.0, 0.0, 0.0)
     resumed = state.snapshot(18.0)
     assert _row(resumed, "robot_replay_real_time_factor") == pytest.approx(1.0)
