@@ -22,6 +22,7 @@ spec:
     - component:teknoir/ghcr.io.teknoir.ros-helm.discovery
     - component:teknoir/ghcr.io.teknoir.ros-helm.tb3-headless-launch
     - component:teknoir/ghcr.io.teknoir.ros-helm.nviros-humanoid-example
+    - component:teknoir/ghcr.io.teknoir.ros-helm.ros-rtsp-bridge
     - component:teknoir/ros2-helm
 
 ---
@@ -50,6 +51,7 @@ spec:
     - component:teknoir/ghcr.io.teknoir.ros-helm.discovery
     - component:teknoir/ghcr.io.teknoir.ros-helm.tb3-headless-launch
     - component:teknoir/ghcr.io.teknoir.ros-helm.nviros-humanoid-example
+    - component:teknoir/ghcr.io.teknoir.ros-helm.ros-rtsp-bridge
   registry: teknoir.github.io/ros-helm
   helmchart: ros
   versions:
@@ -205,6 +207,27 @@ spec:
   lifecycle: experimental
   dockerfile: docker/src/nviros-humanoid-example/Dockerfile
   repository: ghcr.io/teknoir/ros-helm/nviros-humanoid-example
+  versions:
+    - beta
+    - latest
+
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  title: ROS RTSP Bridge Image
+  name: ghcr.io.teknoir.ros-helm.ros-rtsp-bridge
+  namespace: teknoir
+  description: ROS 2 image topics (JPEG or raw sensor_msgs/Image) to RTSP, plus the ros_metrics_bridge MQTT metrics module
+  annotations:
+    'github.com/project-slug': teknoir/ros-helm
+spec:
+  type: image
+  owner: group:teknoir/public
+  system: system:teknoir/core
+  lifecycle: experimental
+  dockerfile: docker/src/ros-rtsp-bridge/Dockerfile
+  repository: ghcr.io/teknoir/ros-helm/ros-rtsp-bridge
   versions:
     - beta
     - latest
