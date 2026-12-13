@@ -360,7 +360,15 @@ class RosMetricsState:
         self._yaw_rate = float(wz)
         self._imu_seen = True
 
-    def on_pointcloud(self, stamp_s, now_s, n_points, nearest_m) -> None:
+    def on_pointcloud(
+        self,
+        stamp_s,
+        now_s,
+        n_points,
+        nearest_m,
+        *,
+        nearest_computed: bool = False,
+    ) -> None:
         now, straggler = self._observe(stamp_s, now_s)
         self._last_wall["pointcloud"] = now
         if straggler:
@@ -369,6 +377,8 @@ class RosMetricsState:
             self._pc_points = int(n_points)
         if nearest_m is not None:
             self._pc_nearest = float(nearest_m)
+        elif nearest_computed:
+            self._pc_nearest = None
         self._pc_seen = True
         self._pc_count += 1
 
@@ -523,7 +533,9 @@ class RosMetricsState:
                     "Heading from the IMU, radians",
                 )
             )
-        rows.append(("robot_faults_active", {}, 1.0 if stale else 0.0, ""))
+        rows.append(
+            ("robot_faults_active", {}, 1.0 if stale else 0.0, "Count of active faults")
+        )
         rows.append(
             (
                 "robot_fault_active",
@@ -554,7 +566,9 @@ class RosMetricsState:
                     "Times the bag stamps jumped back",
                 )
             )
-            if self._rtf is not None:
+            if stale:
+                self._rtf_prev = None
+            elif self._rtf is not None:
                 rows.append(
                     (
                         "robot_replay_real_time_factor",
@@ -567,12 +581,22 @@ class RosMetricsState:
             rows.append(
                 ("robot_yaw_rate_rps", {}, self._yaw_rate, "Angular velocity about z")
             )
-            rows.append(("robot_pitch_degrees", {}, self._pitch_deg, ""))
-            rows.append(("robot_roll_degrees", {}, self._roll_deg, ""))
+            rows.append(
+                ("robot_pitch_degrees", {}, self._pitch_deg, "Pitch from the IMU, degrees")
+            )
+            rows.append(
+                ("robot_roll_degrees", {}, self._roll_deg, "Roll from the IMU, degrees")
+            )
         if self._fix_seen:
-            rows.append(("robot_gps_altitude_meters", {}, self._gps_alt, ""))
-            rows.append(("robot_gps_latitude_degrees", {}, self._gps_lat, ""))
-            rows.append(("robot_gps_longitude_degrees", {}, self._gps_lon, ""))
+            rows.append(
+                ("robot_gps_altitude_meters", {}, self._gps_alt, "GPS altitude, metres")
+            )
+            rows.append(
+                ("robot_gps_latitude_degrees", {}, self._gps_lat, "GPS latitude, degrees")
+            )
+            rows.append(
+                ("robot_gps_longitude_degrees", {}, self._gps_lon, "GPS longitude, degrees")
+            )
         for name in self._rate_names:
             count = self._rate_counts[name]
             self._rate_counts[name] = 0
@@ -593,12 +617,17 @@ class RosMetricsState:
                     "robot_lidar_scan_fps",
                     {},
                     self._pc_count / interval if interval > 0.0 else 0.0,
-                    "",
+                    "PointCloud2 sweep rate",
                 )
             )
             if self._pc_points is not None:
                 rows.append(
-                    ("robot_lidar_points", {}, float(self._pc_points), "")
+                    (
+                        "robot_lidar_points",
+                        {},
+                        float(self._pc_points),
+                        "Points in the latest LiDAR sweep",
+                    )
                 )
             if self._pc_nearest is not None:
                 rows.append(

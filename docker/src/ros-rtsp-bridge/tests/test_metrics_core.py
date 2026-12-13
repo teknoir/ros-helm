@@ -821,12 +821,42 @@ def test_state_unknown_rate_topic_is_ignored():
 
 def test_state_pointcloud():
     state = RosMetricsState(started_at=0.0, pointcloud=True)
-    state.on_pointcloud(100.0, 1.0, 120000, 12.5)
+    state.on_pointcloud(100.0, 1.0, 120000, 12.5, nearest_computed=True)
+    # Skipped sweep (nearest_computed=False) keeps the last nearest return.
     state.on_pointcloud(100.1, 2.0, 120000, None)
     rows = state.snapshot(2.0)
     assert _row(rows, "robot_lidar_points") == 120000.0
     assert _row(rows, "robot_lidar_nearest_ahead_meters") == pytest.approx(12.5)
     assert _row(rows, "robot_lidar_scan_fps") == pytest.approx(1.0)  # 2 sweeps / 2 s
+    # Computed sweep with empty corridor clears the nearest return.
+    state.on_pointcloud(100.2, 3.0, 120000, None, nearest_computed=True)
+    assert "robot_lidar_nearest_ahead_meters" not in _ids(state.snapshot(3.0))
+
+
+def test_state_rtf_omitted_while_stale():
+    state = RosMetricsState(
+        stale_after=3.0,
+        started_at=0.0,
+        bag_metadata=(1000.0, 38.5),
+        task="replay-kitti",
+        bag_configured=True,
+        speed=True,
+    )
+    state.on_speed(1000.0, 1.0, 5.0, 0.0, 0.0)
+    state.snapshot(1.0)
+    state.on_speed(1005.0, 6.0, 5.0, 0.0, 0.0)
+    rows = state.snapshot(6.0)
+    assert _row(rows, "robot_replay_real_time_factor") == pytest.approx(1.0)
+    # Bag stops; past stale_after RTF is dropped instead of holding 1.00x.
+    stale_rows = state.snapshot(12.0)
+    assert _row(stale_rows, "robot_fault_active", fault=DATA_STALE) == 1.0
+    assert "robot_replay_real_time_factor" not in _ids(stale_rows)
+    # Resuming re-seeds RTF rather than averaging across the stall.
+    state.on_speed(1005.5, 13.0, 5.0, 0.0, 0.0)
+    state.snapshot(13.0)
+    state.on_speed(1010.5, 18.0, 5.0, 0.0, 0.0)
+    resumed = state.snapshot(18.0)
+    assert _row(resumed, "robot_replay_real_time_factor") == pytest.approx(1.0)
 
 
 def test_state_pointcloud_without_a_nearest_return():

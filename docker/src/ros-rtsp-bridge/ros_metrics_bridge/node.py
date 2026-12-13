@@ -73,7 +73,7 @@ class RosMetricsBridge(Node):
         self.declare_parameter("document_name", "RosMetrics")
         self.declare_parameter("interval", 5.0)
         self.declare_parameter("stale_after", 3.0)
-        self.declare_parameter("reliability", "reliable")
+        self.declare_parameter("reliability", "best_effort")
         self.declare_parameter("speed_topic", "")
         self.declare_parameter("fix_topic", "")
         self.declare_parameter("imu_topic", "")
@@ -156,7 +156,7 @@ class RosMetricsBridge(Node):
         else:
             self._qos = qos_profile_sensor_data
 
-        self._subscriptions: list = []
+        self._subs: list = []
         self._discovery_timer = None
         self._speed_subscribed = False
         self._rate_subscribed: set[str] = set()
@@ -166,15 +166,15 @@ class RosMetricsBridge(Node):
         self._publisher.start()
 
         if fix_topic:
-            self._subscriptions.append(
+            self._subs.append(
                 self.create_subscription(NavSatFix, fix_topic, self._on_fix, self._qos)
             )
         if imu_topic:
-            self._subscriptions.append(
+            self._subs.append(
                 self.create_subscription(Imu, imu_topic, self._on_imu, self._qos)
             )
         if pointcloud_topic:
-            self._subscriptions.append(
+            self._subs.append(
                 self.create_subscription(
                     PointCloud2, pointcloud_topic, self._on_pointcloud, self._qos
                 )
@@ -220,14 +220,14 @@ class RosMetricsBridge(Node):
         if self._speed_topic and not self._speed_subscribed:
             types = graph.get(self._speed_topic) or set()
             if "geometry_msgs/msg/TwistStamped" in types:
-                self._subscriptions.append(
+                self._subs.append(
                     self.create_subscription(
                         TwistStamped, self._speed_topic, self._on_twist, self._qos
                     )
                 )
                 self._speed_subscribed = True
             elif "nav_msgs/msg/Odometry" in types:
-                self._subscriptions.append(
+                self._subs.append(
                     self.create_subscription(
                         Odometry, self._speed_topic, self._on_odometry, self._qos
                     )
@@ -255,7 +255,7 @@ class RosMetricsBridge(Node):
                     throttle_duration_sec=30.0,
                 )
                 continue
-            self._subscriptions.append(
+            self._subs.append(
                 self.create_subscription(
                     message_class, topic, self._rate_callback(name), self._qos
                 )
@@ -320,6 +320,7 @@ class RosMetricsBridge(Node):
     def _on_pointcloud(self, message: PointCloud2) -> None:
         now = time.monotonic()
         nearest = None
+        nearest_computed = False
         self._sweeps += 1
         if (
             self._lidar_nearest_every > 0
@@ -337,6 +338,7 @@ class RosMetricsBridge(Node):
                     ],
                     bool(message.is_bigendian),
                 )
+                nearest_computed = True
             except Exception as exc:  # a bad sweep must not kill the node
                 self.get_logger().warning(
                     f"Nearest-return scan failed: {exc}", throttle_duration_sec=60.0
@@ -346,6 +348,7 @@ class RosMetricsBridge(Node):
             now,
             int(message.width) * int(message.height),
             nearest,
+            nearest_computed=nearest_computed,
         )
 
     # ---------------------------------------------------------------- publish

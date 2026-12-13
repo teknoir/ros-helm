@@ -112,7 +112,7 @@ Label values are reduced to `[A-Za-z0-9_.:/-]`.
 | `document_name` | `RosMetrics` | `metadata.name` of the document. |
 | `interval` | `5.0` | Publish period in seconds. |
 | `stale_after` | `3.0` | A configured topic silent for longer than this raises `DATA_STALE`. |
-| `reliability` | `reliable` | `best_effort` for lossy high-rate topics; `reliable` for large raw frames. |
+| `reliability` | `best_effort` | `best_effort` (matches both best-effort sensor drivers and reliable publishers) or `reliable` (use for large rosbag topics like PointCloud2 over reliable playback). |
 | `speed_topic` | `""` | `geometry_msgs/TwistStamped` or `nav_msgs/Odometry` (auto-detected from the graph). Speed is `hypot(linear.x, linear.y)`. |
 | `fix_topic` | `""` | `sensor_msgs/NavSatFix`. |
 | `imu_topic` | `""` | `sensor_msgs/Imu`. |

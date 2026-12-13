@@ -138,7 +138,7 @@ class RosRtspBridge(Node):
 
         self._mode: str | None = None  # resolved input: "raw" or "compressed"
         self._sync: StereoSyncBuffer | None = None
-        self._subscriptions: list = []
+        self._subs: list = []
         self._discovery_timer = None
 
         self._writer = threading.Thread(
@@ -274,7 +274,7 @@ class RosRtspBridge(Node):
             timer.cancel()
 
     def _setup_subscriptions(self, mode: str | None) -> None:
-        if self._subscriptions:
+        if self._subs:
             return
         if mode not in ("raw", "compressed"):
             raise ValueError(f"unresolved input mode {mode!r}")
@@ -289,14 +289,14 @@ class RosRtspBridge(Node):
 
         if mode == "compressed":
             for topic in self._topics:
-                self._subscriptions.append(
+                self._subs.append(
                     self.create_subscription(
                         CompressedImage, topic, self._on_compressed, self._qos
                     )
                 )
         else:
             for index, topic in enumerate(self._topics):
-                self._subscriptions.append(
+                self._subs.append(
                     self.create_subscription(
                         Image,
                         topic,
