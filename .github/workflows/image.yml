@@ -1,5 +1,6 @@
 # Generated from charts/ci/files/repos/ros-helm.yaml on 2026-11-23 by plans/cicd/migrate/gen_callers.py
 # Edit freely afterwards; re-running the generator overwrites this file.
+# Note: image-ros-helm-kitti-bag moved to .github/workflows/image-kitti-bag.yml (path-filtered).
 name: image
 
 # Public image: ghcr.io/teknoir/<image>:sha-<8>, plus :<tag> for a v* tag on
@@ -18,19 +19,6 @@ concurrency:
 permissions: {}
 
 jobs:
-  image-ros-helm-kitti-bag:
-    uses: teknoir/ci-workflows/.github/workflows/image.yml@main
-    with:
-      image: ros-helm/kitti-bag
-      context: docker/bags/kitti-bag
-      file: docker/bags/kitti-bag/Dockerfile
-      platforms: linux/amd64,linux/arm64/v8
-      visibility: public
-      runs-on: ubuntu-latest
-      timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
   image-ros-helm-nviros-humanoid-example:
     uses: teknoir/ci-workflows/.github/workflows/image.yml@main
     with:
