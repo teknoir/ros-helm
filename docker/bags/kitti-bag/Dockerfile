@@ -39,7 +39,7 @@ RUN --mount=type=bind,from=kitti2bag,source=/data/kitti.bag,target=/in/kitti.bag
       --exclude-topic /kitti/camera_gray_right/camera_info; \
     python3 -c 'import os; from ruamel.yaml import YAML; y = YAML(); p = "/data/kitti/metadata.yaml"; d = y.load(open(p)); d["rosbag2_bagfile_information"]["custom_data"] = {"kitti_date": os.environ["KITTI_DATE"], "kitti_drive": os.environ["KITTI_DRIVE"]}; y.dump(d, open(p, "w"))'
 
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # hadolint ignore=DL3018
 RUN apk add --no-cache rsync
