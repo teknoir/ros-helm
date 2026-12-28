@@ -22,7 +22,7 @@ RUN set -eu; \
     mv "kitti_${KITTI_DATE}_drive_${KITTI_DRIVE}_synced.bag" /data/kitti.bag; \
     rm -rf "${KITTI_DATE}"
 
-FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS kitti_bag_final
+FROM --platform=$BUILDPLATFORM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS kitti_bag_final
 
 ARG KITTI_DATE=2011_09_26
 ARG KITTI_DRIVE=0059
@@ -39,7 +39,7 @@ RUN --mount=type=bind,from=kitti2bag,source=/data/kitti.bag,target=/in/kitti.bag
       --exclude-topic /kitti/camera_gray_right/camera_info; \
     python3 -c 'import os; from ruamel.yaml import YAML; y = YAML(); p = "/data/kitti/metadata.yaml"; d = y.load(open(p)); d["rosbag2_bagfile_information"]["custom_data"] = {"kitti_date": os.environ["KITTI_DATE"], "kitti_drive": os.environ["KITTI_DRIVE"]}; y.dump(d, open(p, "w"))'
 
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # hadolint ignore=DL3018
 RUN apk add --no-cache rsync
